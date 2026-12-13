@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.iOS(.v17), .macOS(.v14)],
     products: [
         .library(name: "IrodoriTTS", targets: ["IrodoriTTS"]),
+        .library(name: "IrodoriTTSV5", targets: ["IrodoriTTSV5"]),
         .executable(name: "irodori", targets: ["IrodoriCLI"]),
     ],
     targets: [
@@ -15,6 +16,11 @@ let package = Package(
                                  .linkedFramework("Accelerate")]),
         .target(name: "IrodoriTTS", dependencies: ["IrodoriNative"],
                 linkerSettings: [.linkedFramework("AVFoundation")]),
+        // Irodori v5 Small MF Core ML engine, copied from Corvelis/irodori-tts-coreml v0.3.1.
+        .target(name: "IrodoriModelFiles"),
+        .target(name: "IrodoriTTSV5", dependencies: ["IrodoriModelFiles"],
+                linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("AVFoundation"),
+                                 .linkedFramework("CoreML")]),
         .executableTarget(name: "IrodoriCLI", dependencies: ["IrodoriTTS"]),
         .testTarget(name: "IrodoriTTSTests", dependencies: ["IrodoriTTS"]),
     ],
