@@ -53,7 +53,7 @@ target.build_configurations.each do |config|
   s['ASSETCATALOG_COMPILER_APPICON_NAME'] = 'AppIcon-iOS'
   s['GENERATE_INFOPLIST_FILE'] = 'YES'
   s['INFOPLIST_FILE'] = 'QwenTalk/Info-iOS.plist'
-  s['INFOPLIST_KEY_CFBundleDisplayName'] = 'Qwen 会話'
+  s['INFOPLIST_KEY_CFBundleDisplayName'] = 'Qwen Talk 4-v5'
   s['INFOPLIST_KEY_NSMicrophoneUsageDescription'] = '話しかけた声を文字にして返事をするために、マイクで録音します。'
   s['INFOPLIST_KEY_UILaunchScreen_Generation'] = 'YES'
   s['INFOPLIST_KEY_UIApplicationSceneManifest_Generation'] = 'YES'
