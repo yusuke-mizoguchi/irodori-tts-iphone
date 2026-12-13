@@ -212,7 +212,7 @@ private struct SettingsView: View {
                 Text(VoiceMarkers.tones.map { "【\($0.marker)】" }.joined() + " " + VoiceMarkers.events.map { "【\($0.marker)】" }.joined())
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("声の調子") }
-              footer: { Text("キャラクターの設定で Qwen4 に目印を書かせ、Irodori v5 の調子のタグに置き換えます。オフにすると目印は読まずに消すだけになります。「最初の一言を読点で早く出す」は声が早く出ますが、短い切れ端は平板になりやすくなります。12文字に満たない文は次の文とつなげて読みます。目印の使い方は「最初の口調に戻す」で入る既定の設定に書いてあります。") }
+              footer: { Text("キャラクターの設定で Qwen4 に目印を書かせ、Irodori v5 の調子のタグに置き換えます。オフにすると目印は読まずに消すだけになります。「最初の一言を読点で早く出す」は声が早く出ます。8文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けて読みます。目印の使い方は「最初の口調に戻す」で入る既定の設定に書いてあります。") }
             Section {
                 Stepper("最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
             } header: { Text("返事の長さ") }

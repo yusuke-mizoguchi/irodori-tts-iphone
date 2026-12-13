@@ -128,7 +128,7 @@ final class TalkModel: ObservableObject {
         voiceStyle = defaults.string(forKey: "talk.voiceStyle") ?? ""
         maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
         useVoiceMarkers = defaults.object(forKey: "talk.voiceMarkers") as? Bool ?? true
-        earlyFirstPiece = defaults.object(forKey: "talk.earlyFirstPiece") as? Bool ?? false
+        earlyFirstPiece = defaults.object(forKey: "talk.earlyFirstPiece") as? Bool ?? true
         variant = QwenVariant(rawValue: defaults.string(forKey: "talk.variant") ?? "") ?? .jaNoZhLeak
         let d = Self.defaultSampling
         temperature = defaults.object(forKey: "talk.temperature") as? Double ?? d.temperature
@@ -140,6 +140,12 @@ final class TalkModel: ObservableObject {
         selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
         audioEngine.attach(player)
         audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFormat)
+        // Switching the session to play-and-record reconfigures the engine and stops it;
+        // without a restart the first reply after launch played nothing.
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine,
+                                               queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.restartAudio() }
+        }
         refresh()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.memoryMiB = IrodoriV5Memory.current().map { Double($0) / 1_048_576 } }
@@ -280,6 +286,7 @@ final class TalkModel: ObservableObject {
         warmTask = Task { @MainActor in
             defer { self.warmTask = nil; self.busy = false }
             do {
+                try self.configureSession()
                 if self.qwen == nil {
                     self.status = "Qwen4 を読み込んでいます…"
                     self.qwen = QwenSession(model: try QwenModelFiles(textShards: self.qwenStore.shardURLs(self.variant)))
@@ -491,6 +498,16 @@ final class TalkModel: ObservableObject {
 
     // MARK: - Playback
 
+    private func restartAudio() {
+        guard !audioEngine.isRunning else { return }
+        do {
+            try audioEngine.start()
+            if pendingBuffers > 0 { player.play() }
+        } catch {
+            report(error)
+        }
+    }
+
     private func play(_ samples: [Float]) {
         guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
         buffer.frameLength = AVAudioFrameCount(samples.count)
@@ -505,6 +522,7 @@ final class TalkModel: ObservableObject {
                 if self.pendingBuffers == 0 { self.speaking = false }
             }
         }
+        if !audioEngine.isRunning { try? audioEngine.start() }
         if !player.isPlaying { player.play() }
     }
 
@@ -542,7 +560,10 @@ final class SentenceSplitter: @unchecked Sendable {
     private let earlyComma: Bool
     private static let enders: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
     /// Spoken characters a piece needs before it is sent on its own.
-    static let minimumCharacters = 12
+    static let minimumCharacters = 8
+    /// Longer pieces are cut at a comma: a long piece makes v5 split and join
+    /// segments internally, which sounded reverberant.
+    static let maximumCharacters = 28
 
     init(earlyComma: Bool) { self.earlyComma = earlyComma }
 
@@ -553,8 +574,31 @@ final class SentenceSplitter: @unchecked Sendable {
     }
 
     private func release(_ piece: String, into out: inout [String]) {
-        let joined = held + piece
-        if Self.spokenCount(joined) < Self.minimumCharacters { held = joined } else { held = ""; out.append(joined) }
+        for part in Self.cutLong(piece) {
+            if !held.isEmpty, Self.spokenCount(held + part) > Self.maximumCharacters {
+                out.append(held); held = ""
+            }
+            let joined = held + part
+            if Self.spokenCount(joined) < Self.minimumCharacters { held = joined } else { held = ""; out.append(joined) }
+        }
+    }
+
+    /// Cuts a long sentence after commas so each part stays near the maximum length.
+    private static func cutLong(_ text: String) -> [String] {
+        guard spokenCount(text) > maximumCharacters else { return [text] }
+        var parts: [String] = []
+        var current = ""
+        for character in text {
+            current.append(character)
+            if (character == "、" || character == ","), spokenCount(current) >= minimumCharacters + 4 {
+                parts.append(current); current = ""
+            }
+        }
+        if !current.isEmpty {
+            if spokenCount(current) < minimumCharacters, let last = parts.popLast() { parts.append(last + current) }
+            else { parts.append(current) }
+        }
+        return parts
     }
 
     func push(_ chunk: String) -> [String] {
