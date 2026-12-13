@@ -144,6 +144,9 @@ final class TalkModel: ObservableObject {
         memoryTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
 
+    /// Download size for the selected Qwen4 model, without an already finished shared file.
+    var qwenDownloadBytes: Int64 { qwenStore.downloadBytes(variant) }
+
     var ready: Bool { qwenInstalled && voiceInstalled && recognitionInstalled }
 
     func refresh() {

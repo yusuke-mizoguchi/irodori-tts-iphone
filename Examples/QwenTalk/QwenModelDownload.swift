@@ -73,6 +73,11 @@ final class QwenModelStore: @unchecked Sendable {
 
     func installed(_ variant: QwenVariant) -> Bool { variant.shards.allSatisfy(verified) }
 
+    /// Bytes of the files this variant still has to download (a finished shared shard is not counted).
+    func downloadBytes(_ variant: QwenVariant) -> Int64 {
+        variant.shards.filter { size(file($0)) != $0.bytes }.reduce(0) { $0 + $1.bytes }
+    }
+
     func shardURLs(_ variant: QwenVariant) -> [URL] { variant.shards.map(file) }
 
     /// Bytes already on disk for this variant (finished files and partial downloads).
@@ -117,10 +122,12 @@ final class QwenModelStore: @unchecked Sendable {
         }
 
         var done: Int64 = 0
-        let total = variant.totalBytes
+        // Progress counts only the files that still need downloading.
+        let total = max(1, downloadBytes(variant))
         for shard in variant.shards {
             let target = file(shard)
-            if size(target) != shard.bytes {
+            let needed = size(target) != shard.bytes
+            if needed {
                 try await fetch(shard, base: done, total: total, progress: progress)
             }
             if (try? String(contentsOf: receipt(shard), encoding: .utf8)) != shard.sha256 {
@@ -132,7 +139,7 @@ final class QwenModelStore: @unchecked Sendable {
                 }
                 try shard.sha256.write(to: receipt(shard), atomically: true, encoding: .utf8)
             }
-            done += shard.bytes
+            if needed { done += shard.bytes }
             progress(done, total, false)
         }
     }

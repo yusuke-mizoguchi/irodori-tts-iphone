@@ -140,7 +140,9 @@ private struct SetupView: View {
                 }
                 .disabled(model.downloading || model.busy)
                 row("Qwen4 35B-A3B \(model.variant.label)",
-                    String(format: "約%.1f GB · 返事を考えます", Double(model.variant.totalBytes) / 1e9),
+                    model.qwenInstalled
+                        ? String(format: "約%.1f GB · 返事を考えます", Double(model.variant.totalBytes) / 1e9)
+                        : String(format: "取得 約%.1f GB · 返事を考えます", Double(model.qwenDownloadBytes) / 1e9),
                     installed: model.qwenInstalled, action: model.downloadQwen)
                 row("Irodori v5 Small MF INT8", "約1.5 GB · 声にします", installed: model.voiceInstalled, action: model.downloadVoice)
                 row("ReazonSpeech Q4_K", "約357 MB · 声を文字にします", installed: model.recognitionInstalled, action: model.downloadRecognition)
