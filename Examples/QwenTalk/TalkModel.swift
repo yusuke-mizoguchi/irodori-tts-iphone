@@ -1,4 +1,4 @@
-// Voice conversation: ReazonSpeech (speech.cpp) -> Qwen4 (llama.cpp) -> Irodori v5 (Core ML).
+// Voice conversation: ReazonSpeech (speech.cpp) -> Qwen4 (llama.cpp) or Claude Haiku 5.5 -> Irodori v5 (Core ML).
 // Replies stream sentence by sentence into the synthesizer so speech starts before the reply ends.
 import AVFoundation
 import Foundation
@@ -14,6 +14,40 @@ struct TalkLine: Identifiable {
     let speaker: Speaker
     var text: String
     var note: String?
+}
+
+/// Timing of the latest turn, for the breakdown card.
+struct TurnMetrics {
+    var brain: ReplyBrain
+    /// Speech recognition time (nil for typed input).
+    var hearing: Double?
+    /// From sending the conversation to the first whole piece of the reply.
+    var firstPiece: Double?
+    /// Synthesis time of the first piece.
+    var firstVoice: Double?
+    /// From the end of speaking (or pressing send) to the first sound.
+    var total: Double?
+    /// Synthesis time / audio length over the whole reply.
+    var rtf: Double?
+    var tokensPerSecond: Double = 0
+    /// Silence between pieces while the next one was still being made.
+    var gapSeconds: Double = 0
+    var draft: (kept: Int, drafted: Int)?
+    var draftNote: String?
+
+    /// Time in the total that is none of the three named parts (session setup, queueing).
+    var other: Double? {
+        guard let total else { return nil }
+        return max(0, total - (hearing ?? 0) - (firstPiece ?? 0) - (firstVoice ?? 0))
+    }
+}
+
+/// Per-turn timing written from the text callback and the synthesizer task (main actor only).
+private final class TurnTiming: @unchecked Sendable {
+    var firstPiece: Double?
+    var synthesis = 0.0
+    var audio = 0.0
+    var firstSynthesis: Double?
 }
 
 private struct TalkMessage: LocalizedError {
@@ -49,6 +83,31 @@ final class TalkModel: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var failed = false
     @Published private(set) var memoryMiB: Double?
+    @Published private(set) var metrics: TurnMetrics?
+    @Published private(set) var recognizerReady = false
+    @Published private(set) var brainLoaded = false
+
+    // Claude
+    @Published var brain: ReplyBrain {
+        didSet {
+            UserDefaults.standard.set(brain.rawValue, forKey: "talk.brain")
+            guard oldValue != brain else { return }
+            warmedUp = false
+            if brain == .claude {
+                // Qwen4 holds about 5 GB; free it while Claude writes the replies.
+                let old = qwen; qwen = nil; brainLoaded = false
+                Task { await old?.release() }
+            }
+            refresh()
+            warmUp()
+        }
+    }
+    @Published private(set) var apiKeyTail: String?
+    @Published private(set) var apiTestText: String?
+    @Published private(set) var apiTestFailed = false
+
+    /// Display names for reference voices, by id. The files keep their original names.
+    @Published private(set) var referenceNames: [String: String]
 
     // Settings
     @Published var systemPrompt: String { didSet { UserDefaults.standard.set(systemPrompt, forKey: "talk.systemPrompt") } }
@@ -69,7 +128,7 @@ final class TalkModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(variant.rawValue, forKey: "talk.variant")
             // A different GGUF needs a new session.
-            let old = qwen; qwen = nil; warmedUp = false
+            let old = qwen; qwen = nil; warmedUp = false; brainLoaded = false
             Task { await old?.release() }
             refresh()
         }
@@ -110,7 +169,7 @@ final class TalkModel: ObservableObject {
     private var recognizerLoaded = false
     private var qwen: QwenSession?
     private var voice: IrodoriV5Engine?
-    private var history: [QwenMessage] = []
+    private var history: [ChatTurn] = []
     private var recorder: AVAudioRecorder?
     private var timer: Timer?
     private var memoryTimer: Timer?
@@ -122,6 +181,10 @@ final class TalkModel: ObservableObject {
     private let playFormat = AVAudioFormat(standardFormatWithSampleRate: Double(IrodoriV5Audio.sampleRate), channels: 1)!
     private var pendingBuffers = 0
     private var firstVoiceSeconds: Double?
+    // Gap tracking for the breakdown card.
+    private var turnPlaying = false
+    private var lastDrain: Date?
+    private var gapSeconds = 0.0
 
     init(support: URL) {
         let root = support.appendingPathComponent("QwenTalk", isDirectory: true)
@@ -146,6 +209,9 @@ final class TalkModel: ObservableObject {
         repeatPenalty = defaults.object(forKey: "talk.repeatPenalty") as? Double ?? d.repeatPenalty
         repeatWindow = defaults.object(forKey: "talk.repeatWindow") as? Int ?? d.repeatWindow
         selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
+        brain = ReplyBrain(rawValue: defaults.string(forKey: "talk.brain") ?? "") ?? .qwen
+        referenceNames = defaults.dictionary(forKey: "talk.referenceNames") as? [String: String] ?? [:]
+        apiKeyTail = ClaudeKeychain.load().map { String($0.suffix(4)) }
         audioEngine.attach(player)
         audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFormat)
         // Switching the session to play-and-record reconfigures the engine and stops it;
@@ -164,7 +230,21 @@ final class TalkModel: ObservableObject {
     /// Download size for the selected Qwen4 model, without an already finished shared file.
     var qwenDownloadBytes: Int64 { qwenStore.downloadBytes(variant) }
 
-    var ready: Bool { qwenInstalled && voiceInstalled && recognitionInstalled }
+    var ready: Bool { brainAvailable && voiceInstalled && recognitionInstalled }
+
+    /// The selected reply writer can be used: Qwen4 is downloaded, or a Claude key is saved.
+    var brainAvailable: Bool { brain == .qwen ? qwenInstalled : apiKeyTail != nil }
+
+    var brainLabel: String { brain == .qwen ? "Qwen4 \(variant.label)" : "Claude Haiku 5.5" }
+
+    /// The character's name from the prompt (「ラナ」という…), for the header.
+    var characterName: String {
+        guard let open = systemPrompt.firstIndex(of: "「"),
+              let close = systemPrompt[open...].firstIndex(of: "」"),
+              systemPrompt.distance(from: open, to: close) <= 12 else { return "会話" }
+        let name = systemPrompt[systemPrompt.index(after: open)..<close]
+        return name.isEmpty ? "会話" : String(name)
+    }
 
     func refresh() {
         qwenInstalled = qwenStore.installed(variant)
@@ -174,7 +254,10 @@ final class TalkModel: ObservableObject {
         references = (try? library.list()) ?? []
         if let id = selectedReferenceID, !references.contains(where: { $0.id == id }) { selectedReferenceID = nil }
         if status.isEmpty || !busy {
-            status = ready ? "マイクを押して話しかけてね。" : "「準備」でモデルを3つそろえてください。"
+            status = ready ? "マイクを押して話しかけてね。"
+                : (brain == .claude && apiKeyTail == nil && voiceInstalled && recognitionInstalled
+                   ? "「設定」で Claude の API キーを保存してください。"
+                   : "「準備」でモデルをそろえてください。")
             failed = false
         }
     }
@@ -272,6 +355,53 @@ final class TalkModel: ObservableObject {
         }
     }
 
+    func displayName(_ item: IrodoriV5Reference) -> String {
+        referenceNames[item.id.uuidString].flatMap { $0.isEmpty ? nil : $0 } ?? item.title
+    }
+
+    var selectedReferenceName: String {
+        selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map(displayName) ?? "なし（標準）"
+    }
+
+    func renameReference(_ item: IrodoriV5Reference, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == item.title { referenceNames[item.id.uuidString] = nil }
+        else { referenceNames[item.id.uuidString] = trimmed }
+        UserDefaults.standard.set(referenceNames, forKey: "talk.referenceNames")
+    }
+
+    // MARK: - Claude key
+
+    func saveAPIKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if ClaudeKeychain.save(trimmed) {
+            apiKeyTail = String(trimmed.suffix(4)); apiTestText = nil; apiTestFailed = false
+            refresh(); warmUp()
+        } else {
+            apiTestText = "キーを保存できませんでした。"; apiTestFailed = true
+        }
+    }
+
+    func deleteAPIKey() {
+        ClaudeKeychain.delete()
+        apiKeyTail = nil; apiTestText = nil; apiTestFailed = false
+        refresh()
+    }
+
+    func testAPIKey() {
+        guard let key = ClaudeKeychain.load() else { return }
+        apiTestText = "確かめています…"; apiTestFailed = false
+        Task { @MainActor in
+            do {
+                let seconds = try await ClaudeChat(apiKey: key).test()
+                self.apiTestText = String(format: "OK · %.2f 秒", seconds)
+            } catch {
+                self.apiTestText = error.localizedDescription; self.apiTestFailed = true
+            }
+        }
+    }
+
     private var currentReferenceURL: URL? {
         selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map { library.url(for: $0) }
     }
@@ -295,17 +425,21 @@ final class TalkModel: ObservableObject {
             defer { self.warmTask = nil; self.busy = false }
             do {
                 try self.configureSession()
-                if self.qwen == nil {
-                    self.status = "Qwen4 を読み込んでいます…"
-                    self.qwen = QwenSession(model: try QwenModelFiles(textShards: self.qwenStore.shardURLs(self.variant)))
+                if self.brain == .qwen {
+                    if self.qwen == nil {
+                        self.status = "Qwen4 を読み込んでいます…"
+                        self.qwen = QwenSession(model: try QwenModelFiles(textShards: self.qwenStore.shardURLs(self.variant)))
+                    }
+                    self.status = "キャラクターの設定を読み込んでいます…"
+                    try await self.qwen!.prepare([.system(self.systemPrompt)], options: self.currentOptions())
                 }
-                self.status = "キャラクターの設定を読み込んでいます…"
-                try await self.qwen!.prepare([.system(self.systemPrompt)], options: self.currentOptions())
+                self.brainLoaded = true
                 if !self.recognizerLoaded {
                     self.status = "音声認識を読み込んでいます…"
                     try await self.recognizer.prepare(modelFile: self.recognitionFile)
                     self.recognizerLoaded = true
                 }
+                self.recognizerReady = true
                 self.status = "声の準備をしています…"
                 let voice = try self.voiceEngine()
                 let reference = self.currentReferenceURL
@@ -344,6 +478,7 @@ final class TalkModel: ObservableObject {
         turnTask?.cancel()
         history = []
         lines = []
+        metrics = nil
         status = "会話をはじめからにしました。"
     }
 
@@ -399,7 +534,8 @@ final class TalkModel: ObservableObject {
         timer?.invalidate(); timer = nil
         recorder.stop(); self.recorder = nil; recording = false
         let file = recordingFile
-        turnTask = Task { @MainActor in await self.takeTurn(audio: file) }
+        let ended = Date()
+        turnTask = Task { @MainActor in await self.takeTurn(audio: file, started: ended) }
     }
 
     /// Sends typed text instead of speech.
@@ -408,46 +544,58 @@ final class TalkModel: ObservableObject {
         guard ready, !busy, !trimmed.isEmpty else { return }
         stopSpeaking()
         turnTask?.cancel()
-        turnTask = Task { @MainActor in await self.takeTurn(text: trimmed) }
+        let pressed = Date()
+        turnTask = Task { @MainActor in await self.takeTurn(text: trimmed, started: pressed) }
     }
 
-    private func takeTurn(audio: URL? = nil, text typed: String? = nil) async {
+    private func takeTurn(audio: URL? = nil, text typed: String? = nil, started turnStart: Date) async {
         busy = true; failed = false
         defer { busy = false; thinking = false }
         do {
             try configureSession()
             var userText = typed ?? ""
-            var userNote: String?
+            var userNote = "文字で入力"
+            var current = TurnMetrics(brain: brain)
             if let audio {
                 if !recognizerLoaded {
                     status = "音声認識モデルを読み込んでいます…"
                     try await recognizer.prepare(modelFile: recognitionFile)
-                    recognizerLoaded = true
+                    recognizerLoaded = true; recognizerReady = true
                 }
                 status = "聞き取っています…"
                 let result = try await recognizer.transcribe(audio, decoding: .greedy)
                 userText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                userNote = String(format: "認識 %.2f 秒", result.inferenceMilliseconds / 1000)
+                current.hearing = result.inferenceMilliseconds / 1000
+                userNote = String(format: "声で入力 · 認識 %.2f 秒", result.inferenceMilliseconds / 1000)
                 guard !userText.isEmpty else { status = "うまく聞き取れなかった。もう一度話しかけてね。"; return }
             }
             lines.append(TalkLine(speaker: .user, text: userText, note: userNote))
 
-            if qwen == nil {
+            let useClaude = brain == .claude
+            var claudeKey: String?
+            if useClaude {
+                guard let key = ClaudeKeychain.load() else { throw TalkMessage(text: "「設定」で Claude の API キーを保存してください。") }
+                claudeKey = key
+            } else if qwen == nil {
                 status = "Qwen4 を読み込んでいます…（初回は少しかかります）"
                 qwen = QwenSession(model: try QwenModelFiles(textShards: qwenStore.shardURLs(variant)))
+                brainLoaded = true
             }
             let voice = try voiceEngine()
             let referenceURL = currentReferenceURL
             let style = voiceStyle
 
-            history.append(.user(userText))
-            let messages = [QwenMessage.system(systemPrompt)] + history.suffix(12)
+            history.append(ChatTurn(role: .user, text: userText))
+            // Claude needs the conversation to start with the user.
+            let recent = Array(history.suffix(12).drop(while: { $0.role == .assistant }))
             let options = currentOptions()
 
-            // Sentences flow from the token callback to the synthesizer through this stream.
+            // Pieces flow from the text callback to the synthesizer through this stream.
             let (sentences, sink) = AsyncStream<String>.makeStream()
-            let started = Date()
+            let replyStart = Date()
             firstVoiceSeconds = nil
+            turnPlaying = true; lastDrain = nil; gapSeconds = 0
+            let timing = TurnTiming()
             let markers = useVoiceMarkers
             let speaker = Task { @MainActor in
                 var voiceTone = VoiceTone()
@@ -457,7 +605,10 @@ final class TalkModel: ObservableObject {
                     do {
                         let result = try await voice.synthesize(IrodoriV5Request(text: spoken, style: style, referenceURL: referenceURL))
                         if Task.isCancelled { break }
-                        if self.firstVoiceSeconds == nil { self.firstVoiceSeconds = Date().timeIntervalSince(started) }
+                        timing.synthesis += result.metrics.synthesisMS / 1000
+                        timing.audio += result.metrics.audioSeconds
+                        if timing.firstSynthesis == nil { timing.firstSynthesis = result.metrics.elapsedMS / 1000 }
+                        if self.firstVoiceSeconds == nil { self.firstVoiceSeconds = Date().timeIntervalSince(turnStart) }
                         self.play(result.samples)
                     } catch {
                         self.report(error)
@@ -465,43 +616,68 @@ final class TalkModel: ObservableObject {
                 }
             }
 
-            defer { sink.finish(); speaker.cancel() }
+            defer { sink.finish(); speaker.cancel(); turnPlaying = false }
             lines.append(TalkLine(speaker: .assistant, text: ""))
             let index = lines.count - 1
             thinking = true
             status = "考えています…"
             let splitter = SentenceSplitter(earlyComma: earlyFirstPiece)
             let filter = MarkerFilter()
-            let response = try await qwen!.generate(messages, options: options) { chunk in
+            let onText: @Sendable (String) -> Void = { chunk in
                 let (display, speech) = filter.push(chunk)
                 let ready = splitter.push(speech)
                 Task { @MainActor in
                     if index < self.lines.count { self.lines[index].text += display }
                     if self.thinking { self.thinking = false; self.status = "話しています…" }
+                    if !ready.isEmpty, timing.firstPiece == nil { timing.firstPiece = Date().timeIntervalSince(replyStart) }
                 }
                 for sentence in ready { sink.yield(sentence) }
             }
+
+            let rawReply: String
+            if let claudeKey {
+                let system = systemPrompt
+                let reply = try await ClaudeChat(apiKey: claudeKey).reply(system: system, turns: recent,
+                                                                          maxTokens: maxReplyTokens, onText: onText)
+                rawReply = reply.text
+                current.tokensPerSecond = reply.tokensPerSecond
+            } else {
+                let messages = [QwenMessage.system(systemPrompt)] + recent.map {
+                    $0.role == .user ? QwenMessage.user($0.text) : QwenMessage.assistant($0.text)
+                }
+                let response = try await qwen!.generate(messages, options: options, onToken: onText)
+                rawReply = response.text
+                current.tokensPerSecond = response.decodeTokensPerSecond
+                if let drafted = response.draftTokens, let kept = response.acceptedTokens {
+                    current.draft = (kept, drafted)
+                } else if speculative {
+                    current.draftNote = response.speculativeNote ?? "不明"
+                }
+            }
             let (_, tail) = filter.flush()
-            for sentence in splitter.push(tail) { sink.yield(sentence) }
-            if let rest = splitter.flush() { sink.yield(rest) }
+            let tailPieces = splitter.push(tail)
+            let rest = splitter.flush()
+            if timing.firstPiece == nil, !tailPieces.isEmpty || rest != nil { timing.firstPiece = Date().timeIntervalSince(replyStart) }
+            for sentence in tailPieces { sink.yield(sentence) }
+            if let rest { sink.yield(rest) }
             sink.finish()
             thinking = false
             await speaker.value
-            let reply = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reply = rawReply.trimmingCharacters(in: .whitespacesAndNewlines)
             // Keep markers in the history so the model keeps the format; hide them on screen.
-            history.append(.assistant(reply))
+            history.append(ChatTurn(role: .assistant, text: reply))
+            current.firstPiece = timing.firstPiece
+            current.firstVoice = timing.firstSynthesis
+            current.total = firstVoiceSeconds
+            current.rtf = timing.audio > 0 ? timing.synthesis / timing.audio : nil
+            current.gapSeconds = gapSeconds
+            metrics = current
             guard index < lines.count else { return }
             lines[index].text = MarkerFilter.strip(reply)
-            var note = String(format: "最初の文字 %.1f 秒 · 声 %@ · %.1f tok/s",
-                              response.firstTokenSeconds ?? response.prefillSeconds,
-                              firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
-                              response.decodeTokensPerSecond)
-            if let drafted = response.draftTokens, let kept = response.acceptedTokens {
-                note += String(format: " · 先読み %d/%d", kept, drafted)
-            } else if speculative {
-                note += " · 先読みなし"
-                if let reason = response.speculativeNote { note += "（\(reason)）" }
-            }
+            var note = useClaude ? "Claude" : "Qwen4"
+            note += " · 声 " + (firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—")
+            if let rtf = current.rtf { note += String(format: " · RTF %.2f", rtf) }
+            if !useClaude { note += String(format: " · %.1f tok/s", current.tokensPerSecond) }
             lines[index].note = note
             status = "マイクを押して話しかけてね。"
         } catch is CancellationError {
@@ -529,12 +705,15 @@ final class TalkModel: ObservableObject {
         samples.withUnsafeBufferPointer { source in
             buffer.floatChannelData![0].update(from: source.baseAddress!, count: samples.count)
         }
+        if turnPlaying, pendingBuffers == 0, let drained = lastDrain {
+            gapSeconds += Date().timeIntervalSince(drained)
+        }
         pendingBuffers += 1; speaking = true
         player.scheduleBuffer(buffer) { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.pendingBuffers = max(0, self.pendingBuffers - 1)
-                if self.pendingBuffers == 0 { self.speaking = false }
+                if self.pendingBuffers == 0 { self.speaking = false; self.lastDrain = Date() }
             }
         }
         if !audioEngine.isRunning { try? audioEngine.start() }
@@ -574,8 +753,8 @@ final class SentenceSplitter: @unchecked Sendable {
     private var held = ""
     private let earlyComma: Bool
     private static let enders: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
-    /// Spoken characters a piece needs before it is sent on its own.
-    static let minimumCharacters = 8
+    /// Spoken characters a piece needs before it is sent on its own (pieces aim at 15-28).
+    static let minimumCharacters = 15
     /// Longer pieces are cut at a comma: a long piece makes v5 split and join
     /// segments internally, which sounded reverberant.
     static let maximumCharacters = 28
