@@ -496,10 +496,11 @@ final class TalkModel: ObservableObject {
                               response.firstTokenSeconds ?? response.prefillSeconds,
                               firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
                               response.decodeTokensPerSecond)
-            if let drafted = response.draftTokens, let kept = response.acceptedTokens, drafted > 0 {
+            if let drafted = response.draftTokens, let kept = response.acceptedTokens {
                 note += String(format: " · 先読み %d/%d", kept, drafted)
             } else if speculative {
                 note += " · 先読みなし"
+                if let reason = response.speculativeNote { note += "（\(reason)）" }
             }
             lines[index].note = note
             status = "マイクを押して話しかけてね。"
