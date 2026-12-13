@@ -205,6 +205,12 @@ private struct SettingsView: View {
                 TextField("例：落ち着いた声で、少しゆっくり", text: $model.voiceStyle)
             } header: { Text("話し方の指定（任意）") }
             Section {
+                Toggle("声の調子の目印を使う", isOn: $model.useVoiceMarkers)
+                Text(VoiceMarkers.tones.map { "【\($0.marker)】" }.joined() + " " + VoiceMarkers.events.map { "【\($0.marker)】" }.joined())
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("声の調子") }
+              footer: { Text("キャラクターの設定で Qwen4 に目印を書かせ、Irodori v5 の調子のタグに置き換えます。オフにすると目印は読まずに消すだけになります。目印の使い方は「最初の口調に戻す」で入る既定の設定に書いてあります。") }
+            Section {
                 Stepper("最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
             } header: { Text("返事の長さ") }
             Section {

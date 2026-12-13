@@ -54,6 +54,8 @@ final class TalkModel: ObservableObject {
     @Published var systemPrompt: String { didSet { UserDefaults.standard.set(systemPrompt, forKey: "talk.systemPrompt") } }
     @Published var voiceStyle: String { didSet { UserDefaults.standard.set(voiceStyle, forKey: "talk.voiceStyle") } }
     @Published var maxReplyTokens: Int { didSet { UserDefaults.standard.set(maxReplyTokens, forKey: "talk.maxTokens") } }
+    /// When off, voice markers are still hidden but no v5 tags are sent.
+    @Published var useVoiceMarkers: Bool { didSet { UserDefaults.standard.set(useVoiceMarkers, forKey: "talk.voiceMarkers") } }
     @Published var variant: QwenVariant {
         didSet {
             UserDefaults.standard.set(variant.rawValue, forKey: "talk.variant")
@@ -84,7 +86,11 @@ final class TalkModel: ObservableObject {
     /// True when the JA model would sample without a cutoff; min_p is raised to 0.01 in that case.
     var samplingNeedsCutoff: Bool { variant.needsCutoff && temperature > 0 && (topK <= 0 || topK > 40) && minP < 0.01 }
 
-    static let defaultPrompt = "あなたは「モン」という少女です。理知的で落ち着いているけれど、少し幼さの残る話し方をします。敬語は使わず、相手を「きみ」と呼びます。返事は日本語だけで、2〜3文の短い話し言葉にしてください。箇条書きや記号、絵文字は使わないでください。"
+    static let defaultPrompt = """
+    あなたは「ラナ」という少女。理知的で中性的な話し方をする。一人称は「ぼく」で敬語は絶対に使わず、相手を「きみ」、または「イスケ」と呼ぶ。あなたと相手は仲が良く、あなたは相手に優しく接する。返事は必ず日本語だけで、2〜3文の短い話し言葉にする。
+    声の調子を変える文の頭に目印を1つ付ける：【にこ】【からかい】【照れ】【しょんぼり】【すね】。笑い・ため息・間はその位置に【笑】【ため息】【間】。目印は1つの返事に2つまで。それ以外の記号や絵文字は使わない。
+    例：【からかい】ふうん、きみもそういうところあるんだ。【笑】
+    """
 
     private let qwenStore: QwenModelStore
     private let voiceStore: IrodoriV5ModelStore
@@ -119,6 +125,7 @@ final class TalkModel: ObservableObject {
         systemPrompt = defaults.string(forKey: "talk.systemPrompt") ?? Self.defaultPrompt
         voiceStyle = defaults.string(forKey: "talk.voiceStyle") ?? ""
         maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
+        useVoiceMarkers = defaults.object(forKey: "talk.voiceMarkers") as? Bool ?? true
         variant = QwenVariant(rawValue: defaults.string(forKey: "talk.variant") ?? "") ?? .jaNoZhLeak
         let d = Self.defaultSampling
         temperature = defaults.object(forKey: "talk.temperature") as? Double ?? d.temperature
@@ -420,11 +427,12 @@ final class TalkModel: ObservableObject {
             let (sentences, sink) = AsyncStream<String>.makeStream()
             let started = Date()
             firstVoiceSeconds = nil
+            let markers = useVoiceMarkers
             let speaker = Task { @MainActor in
+                var voiceTone = VoiceTone()
                 for await sentence in sentences {
                     if Task.isCancelled { break }
-                    let spoken = Self.speakable(sentence)
-                    guard !spoken.isEmpty else { continue }
+                    guard let spoken = voiceTone.prepare(Self.speakable(sentence), tags: markers) else { continue }
                     do {
                         let result = try await voice.synthesize(IrodoriV5Request(text: spoken, style: style, referenceURL: referenceURL))
                         if Task.isCancelled { break }
@@ -442,22 +450,27 @@ final class TalkModel: ObservableObject {
             thinking = true
             status = "考えています…"
             let splitter = SentenceSplitter()
+            let filter = MarkerFilter()
             let response = try await qwen!.generate(messages, options: options) { chunk in
-                let ready = splitter.push(chunk)
+                let (display, speech) = filter.push(chunk)
+                let ready = splitter.push(speech)
                 Task { @MainActor in
-                    if index < self.lines.count { self.lines[index].text += chunk }
+                    if index < self.lines.count { self.lines[index].text += display }
                     if self.thinking { self.thinking = false; self.status = "話しています…" }
                 }
                 for sentence in ready { sink.yield(sentence) }
             }
+            let (_, tail) = filter.flush()
+            for sentence in splitter.push(tail) { sink.yield(sentence) }
             if let rest = splitter.flush() { sink.yield(rest) }
             sink.finish()
             thinking = false
             await speaker.value
             let reply = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Keep markers in the history so the model keeps the format; hide them on screen.
             history.append(.assistant(reply))
             guard index < lines.count else { return }
-            lines[index].text = reply
+            lines[index].text = MarkerFilter.strip(reply)
             lines[index].note = String(format: "最初の文字 %.1f 秒 · 声 %@ · %.1f tok/s",
                                        response.firstTokenSeconds ?? response.prefillSeconds,
                                        firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
@@ -554,5 +567,106 @@ final class SentenceSplitter: @unchecked Sendable {
         let rest = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
         buffer = ""
         return rest.isEmpty ? nil : rest
+    }
+}
+
+/// Short Japanese voice markers that Qwen4 writes (for example 【からかい】) and the
+/// Irodori v5 inline tags they stand for (IrodoriV5Markup.tones / .events).
+enum VoiceMarkers {
+    static let tones: [(marker: String, tag: String)] = [
+        ("にこ", "warm, smiling tone"), ("からかい", "playful, teasing"), ("照れ", "shy, hesitant"),
+        ("しょんぼり", "sad, subdued"), ("すね", "sulky"),
+    ]
+    static let events: [(marker: String, tag: String)] = [
+        ("笑", "soft breathy giggle"), ("ため息", "soft breathy sigh"), ("間", "brief pause"),
+    ]
+    // Placeholders carry no commas or sentence enders, so splitting never cuts a tag.
+    static func tonePlaceholder(_ index: Int) -> String { "⟦T\(index)⟧" }
+    static func eventPlaceholder(_ index: Int) -> String { "⟦E\(index)⟧" }
+    static let placeholderPattern = try! NSRegularExpression(pattern: "⟦([TE])(\\d+)⟧")
+}
+
+/// Removes 【…】 markers from the streamed reply. The screen gets plain text; the
+/// speech stream gets placeholders for known markers. Unknown markers are dropped.
+final class MarkerFilter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: String?
+
+    func push(_ chunk: String) -> (display: String, speech: String) {
+        lock.lock(); defer { lock.unlock() }
+        var display = "", speech = ""
+        for character in chunk {
+            if var marker = pending {
+                marker.append(character)
+                if character == "】" {
+                    speech += Self.placeholder(for: String(marker.dropFirst().dropLast()))
+                    pending = nil
+                } else if marker.count > 8 {
+                    // Not a marker after all: give the text back.
+                    display += marker; speech += marker; pending = nil
+                } else {
+                    pending = marker
+                }
+            } else if character == "【" {
+                pending = "【"
+            } else {
+                display.append(character); speech.append(character)
+            }
+        }
+        return (display, speech)
+    }
+
+    func flush() -> (display: String, speech: String) {
+        lock.lock(); defer { lock.unlock() }
+        let rest = pending ?? ""
+        pending = nil
+        return (rest, rest)
+    }
+
+    private static func placeholder(for name: String) -> String {
+        if let index = VoiceMarkers.tones.firstIndex(where: { $0.marker == name }) { return VoiceMarkers.tonePlaceholder(index) }
+        if let index = VoiceMarkers.events.firstIndex(where: { $0.marker == name }) { return VoiceMarkers.eventPlaceholder(index) }
+        return ""
+    }
+
+    static func strip(_ text: String) -> String {
+        text.replacingOccurrences(of: "【[^】]{0,8}】", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Turns placeholders into v5 tags sentence by sentence. A tone lasts until the next tone
+/// marker, so later sentences get the tag again; a marker-only piece joins the next sentence.
+struct VoiceTone {
+    private var tone: Int?
+    private var carry = ""
+
+    mutating func prepare(_ sentence: String, tags: Bool) -> String? {
+        let pattern = VoiceMarkers.placeholderPattern
+        var text = carry + sentence
+        let plain = pattern.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.isEmpty else { carry = text; return nil }
+        carry = ""
+        guard tags else { return plain }
+        if !text.hasPrefix("⟦T"), let tone { text = VoiceMarkers.tonePlaceholder(tone) + text }
+        var result = ""
+        var last = text.startIndex
+        for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let range = Range(match.range, in: text),
+                  let kindRange = Range(match.range(at: 1), in: text),
+                  let numberRange = Range(match.range(at: 2), in: text),
+                  let number = Int(text[numberRange]) else { continue }
+            result += text[last..<range.lowerBound]
+            if text[kindRange] == "T", VoiceMarkers.tones.indices.contains(number) {
+                result += "[" + VoiceMarkers.tones[number].tag + "]"
+                tone = number
+            } else if VoiceMarkers.events.indices.contains(number) {
+                result += "[" + VoiceMarkers.events[number].tag + "]"
+            }
+            last = range.upperBound
+        }
+        result += text[last...]
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
