@@ -1,0 +1,99 @@
+name: Build unsigned IPA (Qwen talk)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      # Qwen4 runtime sources (with the diagnostic changes) from the Qwen4-iPhone fork.
+      - uses: actions/checkout@v6
+        with:
+          repository: yusuke-mizoguchi/Qwen4-iPhone
+          path: external/Qwen4-iPhone
+
+      - name: Select newest Xcode
+        run: |
+          newest="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$newest/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $newest"
+
+      - name: Install tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos -f metal || xcodebuild -downloadComponent MetalToolchain
+          command -v ninja || brew install ninja
+          cmake --version
+
+      # Rebuild speech.cpp from its pinned source instead of using the bundled binary.
+      - name: Rebuild speech.cpp runtime from source
+        run: |
+          bash Scripts/setup.sh --comparison --build-runtime
+          python3 Scripts/package_speech_runtime.py --verify
+
+      # Rebuild PocketQwenNative.xcframework from source instead of using the bundled binary.
+      - name: Rebuild Qwen4 runtime from source
+        run: |
+          if ! command -v pod; then
+            gem install --user-install cocoapods --no-document
+            export PATH="$(ruby -e 'puts Gem.user_dir')/bin:$PATH"
+          fi
+          pod --version
+          cd external/Qwen4-iPhone
+          python3 scripts/build_swift_framework.py
+          ls -la Frameworks/PocketQwenNative.xcframework/ios-arm64/PocketQwenNative.framework
+
+      - name: Generate Qwen talk project
+        run: |
+          ruby --version
+          gem install --user-install xcodeproj -v 1.27.0 --no-document
+          ruby Scripts/generate_qwentalk_project.rb
+
+      - name: Build Qwen talk app without signing
+        run: |
+          xcodebuild -project Examples/QwenTalk.xcodeproj -scheme QwenTalk \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          ls build/Build/Products/Release-iphoneos
+
+      - name: Package IPA
+        run: |
+          app="$(ls -d build/Build/Products/Release-iphoneos/*.app | head -1)"
+          mkdir -p out/Payload
+          cp -R "$app" out/Payload/
+          app="out/Payload/$(basename "$app")"
+          cat > out/app.entitlements <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>com.apple.developer.kernel.increased-memory-limit</key>
+          	<true/>
+          </dict>
+          </plist>
+          PLIST
+          sed -i '' 's/^          //' out/app.entitlements
+          # Impactor reads the entitlements it requests from the binary, so embed them
+          # with an ad-hoc signature (Impactor re-signs everything afterwards).
+          for f in "$app"/Frameworks/*; do
+            [ -e "$f" ] && codesign --force --sign - --timestamp=none "$f"
+          done
+          codesign --force --sign - --timestamp=none --entitlements out/app.entitlements "$app"
+          codesign -d --entitlements - "$app"
+          codesign -d --entitlements - "$app" 2>&1 | grep -q increased-memory-limit
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist"
+          cd out && zip -qry QwenTalk-unsigned.ipa Payload
+          ls -lh QwenTalk-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QwenTalk-unsigned-ipa
+          path: out/QwenTalk-unsigned.ipa
+          retention-days: 14

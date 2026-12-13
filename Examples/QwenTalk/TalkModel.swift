@@ -1,0 +1,458 @@
+// Voice conversation: ReazonSpeech (speech.cpp) -> Qwen4 (llama.cpp) -> Irodori v5 (Core ML).
+// Replies stream sentence by sentence into the synthesizer so speech starts before the reply ends.
+import AVFoundation
+import Foundation
+import SwiftUI
+import UIKit
+import IrodoriSpeechCpp
+import IrodoriTTSV5
+import PocketQwen
+
+struct TalkLine: Identifiable {
+    enum Speaker { case user, assistant }
+    let id = UUID()
+    let speaker: Speaker
+    var text: String
+    var note: String?
+}
+
+private struct TalkMessage: LocalizedError {
+    let text: String
+    var errorDescription: String? { text }
+}
+
+@MainActor
+final class TalkModel: ObservableObject {
+    // Setup state
+    @Published private(set) var qwenInstalled = false
+    @Published private(set) var voiceInstalled = false
+    @Published private(set) var recognitionInstalled = false
+    @Published private(set) var references: [IrodoriV5Reference] = []
+    @Published var selectedReferenceID: UUID? {
+        didSet { UserDefaults.standard.set(selectedReferenceID?.uuidString, forKey: "talk.reference") }
+    }
+    @Published private(set) var downloadText: String?
+    @Published private(set) var downloadFraction: Double?
+
+    // Conversation state
+    @Published private(set) var lines: [TalkLine] = []
+    @Published private(set) var recording = false
+    @Published private(set) var recordingSeconds = 0.0
+    @Published private(set) var thinking = false
+    @Published private(set) var speaking = false
+    @Published private(set) var busy = false
+    @Published private(set) var status = ""
+    @Published private(set) var failed = false
+    @Published private(set) var memoryMiB: Double?
+
+    // Settings
+    @Published var systemPrompt: String { didSet { UserDefaults.standard.set(systemPrompt, forKey: "talk.systemPrompt") } }
+    @Published var voiceStyle: String { didSet { UserDefaults.standard.set(voiceStyle, forKey: "talk.voiceStyle") } }
+    @Published var maxReplyTokens: Int { didSet { UserDefaults.standard.set(maxReplyTokens, forKey: "talk.maxTokens") } }
+
+    static let defaultPrompt = "あなたは「モン」という少女です。理知的で落ち着いているけれど、少し幼さの残る話し方をします。敬語は使わず、相手を「きみ」と呼びます。返事は日本語だけで、2〜3文の短い話し言葉にしてください。箇条書きや記号、絵文字は使わないでください。"
+
+    private let qwenStore: QwenModelStore
+    private let voiceStore: IrodoriV5ModelStore
+    private let library: IrodoriV5ReferenceLibrary
+    private let recognitionFile: URL
+    private let recordingFile: URL
+    private let recognizer = SpeechRecognitionEngine(preferGpuGreedy: true)
+    private var recognizerLoaded = false
+    private var qwen: QwenSession?
+    private var voice: IrodoriV5Engine?
+    private var history: [QwenMessage] = []
+    private var recorder: AVAudioRecorder?
+    private var timer: Timer?
+    private var memoryTimer: Timer?
+    private var turnTask: Task<Void, Never>?
+    private var downloadTask: Task<Void, Never>?
+
+    private let audioEngine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let playFormat = AVAudioFormat(standardFormatWithSampleRate: Double(IrodoriV5Audio.sampleRate), channels: 1)!
+    private var pendingBuffers = 0
+    private var firstVoiceSeconds: Double?
+
+    init(support: URL) {
+        let root = support.appendingPathComponent("QwenTalk", isDirectory: true)
+        qwenStore = QwenModelStore(support: support)
+        voiceStore = IrodoriV5ModelStore(directory: root.appendingPathComponent("Voice"))
+        library = IrodoriV5ReferenceLibrary(root: root.appendingPathComponent("References"))
+        recognitionFile = root.appendingPathComponent("Recognition/\(ReazonSpeechModel.fileName)")
+        recordingFile = root.appendingPathComponent("Recognition/recording.wav")
+        let defaults = UserDefaults.standard
+        systemPrompt = defaults.string(forKey: "talk.systemPrompt") ?? Self.defaultPrompt
+        voiceStyle = defaults.string(forKey: "talk.voiceStyle") ?? ""
+        maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
+        selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
+        audioEngine.attach(player)
+        audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFormat)
+        refresh()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.memoryMiB = IrodoriV5Memory.current().map { Double($0) / 1_048_576 } }
+        }
+        memoryTimer = timer; RunLoop.main.add(timer, forMode: .common)
+    }
+
+    var ready: Bool { qwenInstalled && voiceInstalled && recognitionInstalled }
+
+    func refresh() {
+        qwenInstalled = qwenStore.installed
+        voiceInstalled = voiceStore.installed(.int8) != nil
+        recognitionInstalled = (try? ReazonSpeechModel.validate(recognitionFile)) != nil
+        references = (try? library.list()) ?? []
+        if let id = selectedReferenceID, !references.contains(where: { $0.id == id }) { selectedReferenceID = nil }
+        if status.isEmpty || !busy {
+            status = ready ? "マイクを押して話しかけてね。" : "「準備」でモデルを3つそろえてください。"
+            failed = false
+        }
+    }
+
+    private func report(_ error: Error) {
+        failed = true
+        status = error.localizedDescription
+    }
+
+    // MARK: - Downloads
+
+    func downloadQwen() {
+        startDownload("Qwen4 JA-NoZhLeak") { update in
+            try await self.qwenStore.download { done, total, verifying in
+                update(Double(done) / Double(total), verifying
+                       ? "Qwen4 のファイルを確かめています…"
+                       : String(format: "Qwen4 を取得中 %.1f / %.1f GB", Double(done) / 1e9, Double(total) / 1e9))
+            }
+        }
+    }
+
+    func downloadVoice() {
+        startDownload("Irodori v5 INT8") { update in
+            try await self.voiceStore.install(.int8) { progress in
+                update(progress.fraction, String(format: "Irodori v5 を取得中 %.0f%%", progress.fraction * 100))
+            }
+        }
+    }
+
+    func downloadRecognition() {
+        let target = recognitionFile
+        startDownload("ReazonSpeech") { update in
+            try await ReazonSpeechModel.download(to: target) { count in
+                let fraction = Double(count) / Double(ReazonSpeechModel.bytes)
+                update(fraction, String(format: "音声認識モデルを取得中 %.0f%%", fraction * 100))
+            }
+        }
+    }
+
+    private func startDownload(_ name: String,
+                               _ body: @escaping @MainActor (@escaping @Sendable (Double, String) -> Void) async throws -> Void) {
+        guard downloadTask == nil else { return }
+        UIApplication.shared.isIdleTimerDisabled = true
+        downloadFraction = 0; downloadText = "\(name) の取得を始めます…"; failed = false
+        downloadTask = Task { @MainActor in
+            defer {
+                self.downloadTask = nil; self.downloadFraction = nil; self.downloadText = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+                self.refresh()
+            }
+            do {
+                try await body { fraction, text in
+                    Task { @MainActor in self.downloadFraction = fraction; self.downloadText = text }
+                }
+                self.status = "\(name) の取得と確認が終わりました。"
+            } catch is CancellationError {
+                self.status = "取得を止めました。もう一度押すと続きから再開します。"
+            } catch {
+                self.report(error)
+            }
+        }
+    }
+
+    var downloading: Bool { downloadTask != nil }
+    func cancelDownload() { downloadTask?.cancel() }
+
+    func removeQwen() {
+        Task { @MainActor in
+            await qwen?.release(); qwen = nil
+            do { try qwenStore.remove() } catch { report(error) }
+            refresh()
+        }
+    }
+
+    // MARK: - Reference voice
+
+    func importReference(_ url: URL) {
+        run("参照音声を登録しています…") {
+            let allowed = url.startAccessingSecurityScopedResource()
+            defer { if allowed { url.stopAccessingSecurityScopedResource() } }
+            let engine = try self.voiceEngine()
+            let (item, clipped) = try await engine.importReference(from: url)
+            self.refresh()
+            self.selectedReferenceID = item.id
+            self.status = clipped ? "先頭30秒を参照音声として登録しました。" : "参照音声を登録しました。"
+        }
+    }
+
+    func removeReference(_ item: IrodoriV5Reference) {
+        run("参照音声を削除しています…") {
+            try await self.voiceEngine().removeReference(item)
+            self.refresh()
+        }
+    }
+
+    private func voiceEngine() throws -> IrodoriV5Engine {
+        if let voice { return voice }
+        guard let installed = voiceStore.installed(.int8) else { throw TalkMessage(text: "Irodori v5 のモデルを取得してください。") }
+        let engine = IrodoriV5Engine(modelDirectory: installed.directory, referenceLibrary: library)
+        voice = engine
+        return engine
+    }
+
+    private func run(_ text: String, _ body: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true; failed = false; status = text
+        Task { @MainActor in
+            defer { self.busy = false }
+            do { try await body() } catch { self.report(error) }
+        }
+    }
+
+    // MARK: - Conversation
+
+    func resetConversation() {
+        stopSpeaking()
+        turnTask?.cancel()
+        history = []
+        lines = []
+        status = "会話をはじめからにしました。"
+    }
+
+    func toggleRecording() {
+        if recording { finishRecording() } else { startRecording() }
+    }
+
+    private func configureSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+        try session.setActive(true)
+        if !audioEngine.isRunning { try audioEngine.start() }
+    }
+
+    private func startRecording() {
+        guard ready else { status = "先に「準備」でモデルを3つそろえてください。"; failed = true; return }
+        if busy {
+            // A second press during a reply stops it.
+            turnTask?.cancel(); stopSpeaking(); status = "止めました。"
+            return
+        }
+        stopSpeaking()
+        Task { @MainActor in
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                self.report(TalkMessage(text: "マイクが許可されていません。設定アプリで許可してください。")); return
+            }
+            do {
+                try self.configureSession()
+                try FileManager.default.createDirectory(at: self.recordingFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let recorder = try AVAudioRecorder(url: self.recordingFile, settings: [
+                    AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16_000, AVNumberOfChannelsKey: 1,
+                    AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false])
+                guard recorder.record(forDuration: 60) else { throw TalkMessage(text: "録音を始められませんでした。") }
+                self.recorder = recorder
+                self.recording = true; self.recordingSeconds = 0; self.failed = false
+                self.status = "聞いてるよ。話し終えたらもう一度押してね。"
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, let recorder = self.recorder else { return }
+                        self.recordingSeconds = recorder.currentTime
+                        if recorder.currentTime >= 60 || !recorder.isRecording { self.finishRecording() }
+                    }
+                }
+                self.timer = timer; RunLoop.main.add(timer, forMode: .common)
+            } catch {
+                self.report(error)
+            }
+        }
+    }
+
+    private func finishRecording() {
+        guard let recorder else { return }
+        timer?.invalidate(); timer = nil
+        recorder.stop(); self.recorder = nil; recording = false
+        let file = recordingFile
+        turnTask = Task { @MainActor in await self.takeTurn(audio: file) }
+    }
+
+    /// Sends typed text instead of speech.
+    func send(text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ready, !busy, !trimmed.isEmpty else { return }
+        stopSpeaking()
+        turnTask?.cancel()
+        turnTask = Task { @MainActor in await self.takeTurn(text: trimmed) }
+    }
+
+    private func takeTurn(audio: URL? = nil, text typed: String? = nil) async {
+        busy = true; failed = false
+        defer { busy = false; thinking = false }
+        do {
+            try configureSession()
+            var userText = typed ?? ""
+            var userNote: String?
+            if let audio {
+                if !recognizerLoaded {
+                    status = "音声認識モデルを読み込んでいます…"
+                    try await recognizer.prepare(modelFile: recognitionFile)
+                    recognizerLoaded = true
+                }
+                status = "聞き取っています…"
+                let result = try await recognizer.transcribe(audio, decoding: .greedy)
+                userText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                userNote = String(format: "認識 %.2f 秒", result.inferenceMilliseconds / 1000)
+                guard !userText.isEmpty else { status = "うまく聞き取れなかった。もう一度話しかけてね。"; return }
+            }
+            lines.append(TalkLine(speaker: .user, text: userText, note: userNote))
+
+            if qwen == nil {
+                status = "Qwen4 を読み込んでいます…（初回は少しかかります）"
+                qwen = QwenSession(model: try QwenModelFiles(textShards: qwenStore.shardURLs))
+            }
+            let voice = try voiceEngine()
+            let referenceURL = selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map { library.url(for: $0) }
+            let style = voiceStyle
+
+            history.append(.user(userText))
+            let messages = [QwenMessage.system(systemPrompt)] + history.suffix(12)
+            let options = QwenOptions(context: .tokens4K, maxOutputTokens: maxReplyTokens, thinking: false,
+                                      temperature: 0.7, topP: 0.8, topK: 20, minP: 0.05)
+
+            // Sentences flow from the token callback to the synthesizer through this stream.
+            let (sentences, sink) = AsyncStream<String>.makeStream()
+            let started = Date()
+            firstVoiceSeconds = nil
+            let speaker = Task { @MainActor in
+                for await sentence in sentences {
+                    if Task.isCancelled { break }
+                    let spoken = Self.speakable(sentence)
+                    guard !spoken.isEmpty else { continue }
+                    do {
+                        let result = try await voice.synthesize(IrodoriV5Request(text: spoken, style: style, referenceURL: referenceURL))
+                        if Task.isCancelled { break }
+                        if self.firstVoiceSeconds == nil { self.firstVoiceSeconds = Date().timeIntervalSince(started) }
+                        self.play(result.samples)
+                    } catch {
+                        self.report(error)
+                    }
+                }
+            }
+
+            defer { sink.finish(); speaker.cancel() }
+            lines.append(TalkLine(speaker: .assistant, text: ""))
+            let index = lines.count - 1
+            thinking = true
+            status = "考えています…"
+            let splitter = SentenceSplitter()
+            let response = try await qwen!.generate(messages, options: options) { chunk in
+                let ready = splitter.push(chunk)
+                Task { @MainActor in
+                    if index < self.lines.count { self.lines[index].text += chunk }
+                    if self.thinking { self.thinking = false; self.status = "話しています…" }
+                }
+                for sentence in ready { sink.yield(sentence) }
+            }
+            if let rest = splitter.flush() { sink.yield(rest) }
+            sink.finish()
+            thinking = false
+            await speaker.value
+            let reply = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            history.append(.assistant(reply))
+            guard index < lines.count else { return }
+            lines[index].text = reply
+            lines[index].note = String(format: "最初の文字 %.1f 秒 · 声 %@ · %.1f tok/s",
+                                       response.firstTokenSeconds ?? response.prefillSeconds,
+                                       firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
+                                       response.decodeTokensPerSecond)
+            status = "マイクを押して話しかけてね。"
+        } catch is CancellationError {
+            status = "止めました。"
+        } catch {
+            report(error)
+        }
+    }
+
+    // MARK: - Playback
+
+    private func play(_ samples: [Float]) {
+        guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(samples.count)) else { return }
+        buffer.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { source in
+            buffer.floatChannelData![0].update(from: source.baseAddress!, count: samples.count)
+        }
+        pendingBuffers += 1; speaking = true
+        player.scheduleBuffer(buffer) { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.pendingBuffers = max(0, self.pendingBuffers - 1)
+                if self.pendingBuffers == 0 { self.speaking = false }
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+
+    func stopSpeaking() {
+        player.stop()
+        pendingBuffers = 0; speaking = false
+    }
+
+    func stopAll() {
+        turnTask?.cancel()
+        stopSpeaking()
+        if recorder != nil {
+            timer?.invalidate(); timer = nil
+            recorder?.stop(); recorder = nil; recording = false
+        }
+    }
+
+    /// Removes markup the synthesizer should not read aloud.
+    static func speakable(_ text: String) -> String {
+        var out = text
+        for mark in ["**", "__", "`", "#", "*", "＊", "・"] { out = out.replacingOccurrences(of: mark, with: "") }
+        out = out.replacingOccurrences(of: #"\s*[-•]\s+"#, with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"[\p{So}\p{Sk}]"#, with: "", options: .regularExpression)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Collects streamed text and releases whole sentences.
+final class SentenceSplitter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = ""
+    private static let enders: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
+
+    func push(_ chunk: String) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        buffer += chunk
+        var out: [String] = []
+        while let cut = buffer.firstIndex(where: { Self.enders.contains($0) }) {
+            var end = buffer.index(after: cut)
+            // Keep closing quotes and brackets with their sentence.
+            while end < buffer.endIndex, "」』）)".contains(buffer[end]) { end = buffer.index(after: end) }
+            let sentence = String(buffer[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer = String(buffer[end...])
+            if !sentence.isEmpty { out.append(sentence) }
+        }
+        // Very long sentences start speaking at a comma.
+        if buffer.count > 60, let comma = buffer.lastIndex(where: { $0 == "、" || $0 == "," }) {
+            let end = buffer.index(after: comma)
+            out.append(String(buffer[..<end]))
+            buffer = String(buffer[end...])
+        }
+        return out
+    }
+
+    func flush() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        let rest = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        buffer = ""
+        return rest.isEmpty ? nil : rest
+    }
+}
