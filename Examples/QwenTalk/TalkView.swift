@@ -209,10 +209,11 @@ private struct SettingsView: View {
             Section {
                 Toggle("声の調子の目印を使う", isOn: $model.useVoiceMarkers)
                 Toggle("最初の一言を読点で早く出す", isOn: $model.earlyFirstPiece)
+                Toggle("先読み生成（MTP・試験中）", isOn: $model.speculative)
                 Text(VoiceMarkers.tones.map { "【\($0.marker)】" }.joined() + " " + VoiceMarkers.events.map { "【\($0.marker)】" }.joined())
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("声の調子") }
-              footer: { Text("キャラクターの設定で Qwen4 に目印を書かせ、Irodori v5 の調子のタグに置き換えます。オフにすると目印は読まずに消すだけになります。「最初の一言を読点で早く出す」は声が早く出ます。8文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けて読みます。目印の使い方は「最初の口調に戻す」で入る既定の設定に書いてあります。") }
+              footer: { Text("キャラクターの設定で Qwen4 に目印を書かせ、Irodori v5 の調子のタグに置き換えます。オフにすると目印は読まずに消すだけになります。「最初の一言を読点で早く出す」は声が早く出ます。「先読み生成」は Qwen4 の MTP 層で数文字先を下書きしてまとめて確かめます。切り替えると次の返事でモデルを読み込み直し、メモリを数百MB多く使います。返事の下に採用された数/下書きの数が出ます。8文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けて読みます。目印の使い方は「最初の口調に戻す」で入る既定の設定に書いてあります。") }
             Section {
                 Stepper("最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
             } header: { Text("返事の長さ") }

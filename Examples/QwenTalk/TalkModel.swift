@@ -56,6 +56,13 @@ final class TalkModel: ObservableObject {
     @Published var maxReplyTokens: Int { didSet { UserDefaults.standard.set(maxReplyTokens, forKey: "talk.maxTokens") } }
     /// When off, voice markers are still hidden but no v5 tags are sent.
     @Published var useVoiceMarkers: Bool { didSet { UserDefaults.standard.set(useVoiceMarkers, forKey: "talk.voiceMarkers") } }
+    /// Experimental MTP speculative decoding in Qwen4. Switching reloads the model on the next reply.
+    @Published var speculative: Bool {
+        didSet {
+            UserDefaults.standard.set(speculative, forKey: "talk.speculative")
+            if oldValue != speculative { warmedUp = false }
+        }
+    }
     /// Speak the first piece at a comma (faster start, but a short piece can sound flat).
     @Published var earlyFirstPiece: Bool { didSet { UserDefaults.standard.set(earlyFirstPiece, forKey: "talk.earlyFirstPiece") } }
     @Published var variant: QwenVariant {
@@ -129,6 +136,7 @@ final class TalkModel: ObservableObject {
         maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
         useVoiceMarkers = defaults.object(forKey: "talk.voiceMarkers") as? Bool ?? true
         earlyFirstPiece = defaults.object(forKey: "talk.earlyFirstPiece") as? Bool ?? true
+        speculative = defaults.object(forKey: "talk.speculative") as? Bool ?? false
         variant = QwenVariant(rawValue: defaults.string(forKey: "talk.variant") ?? "") ?? .jaNoZhLeak
         let d = Self.defaultSampling
         temperature = defaults.object(forKey: "talk.temperature") as? Double ?? d.temperature
@@ -272,7 +280,7 @@ final class TalkModel: ObservableObject {
         QwenOptions(context: .tokens4K, maxOutputTokens: maxReplyTokens, thinking: false,
                     temperature: temperature, topP: topP, topK: max(0, topK),
                     minP: samplingNeedsCutoff ? 0.01 : minP,
-                    repeatPenalty: repeatPenalty, repeatWindow: repeatWindow)
+                    repeatPenalty: repeatPenalty, repeatWindow: repeatWindow, speculative: speculative)
     }
 
     private var warmTask: Task<Void, Never>?
@@ -484,10 +492,16 @@ final class TalkModel: ObservableObject {
             history.append(.assistant(reply))
             guard index < lines.count else { return }
             lines[index].text = MarkerFilter.strip(reply)
-            lines[index].note = String(format: "最初の文字 %.1f 秒 · 声 %@ · %.1f tok/s",
-                                       response.firstTokenSeconds ?? response.prefillSeconds,
-                                       firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
-                                       response.decodeTokensPerSecond)
+            var note = String(format: "最初の文字 %.1f 秒 · 声 %@ · %.1f tok/s",
+                              response.firstTokenSeconds ?? response.prefillSeconds,
+                              firstVoiceSeconds.map { String(format: "%.1f 秒", $0) } ?? "—",
+                              response.decodeTokensPerSecond)
+            if let drafted = response.draftTokens, let kept = response.acceptedTokens, drafted > 0 {
+                note += String(format: " · 先読み %d/%d", kept, drafted)
+            } else if speculative {
+                note += " · 先読みなし"
+            }
+            lines[index].note = note
             status = "マイクを押して話しかけてね。"
         } catch is CancellationError {
             status = "止めました。"
