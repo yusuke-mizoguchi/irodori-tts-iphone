@@ -131,7 +131,15 @@ private struct SetupView: View {
     var body: some View {
         Form {
             Section {
-                row("Qwen4 35B-A3B JA-NoZhLeak", "約32.0 GB · 返事を考えます", installed: model.qwenInstalled, action: model.downloadQwen)
+                Picker("Qwen4 のモデル", selection: $model.variant) {
+                    ForEach(QwenVariant.allCases) { variant in
+                        Text(variant.label + (model.installedVariants.contains(variant) ? " ✓" : "")).tag(variant)
+                    }
+                }
+                .disabled(model.downloading || model.busy)
+                row("Qwen4 35B-A3B \(model.variant.label)",
+                    String(format: "約%.1f GB · 返事を考えます", Double(model.variant.totalBytes) / 1e9),
+                    installed: model.qwenInstalled, action: model.downloadQwen)
                 row("Irodori v5 Small MF INT8", "約1.5 GB · 声にします", installed: model.voiceInstalled, action: model.downloadVoice)
                 row("ReazonSpeech Q4_K", "約357 MB · 声を文字にします", installed: model.recognitionInstalled, action: model.downloadRecognition)
                 if let text = model.downloadText {
@@ -142,7 +150,7 @@ private struct SetupView: View {
                     }
                 }
             } header: { Text("モデル") }
-              footer: { Text("Wi-Fi で、充電しながら取得してください。取得中は画面が消えないようにします。途中で止めても、もう一度押すと続きから再開します。どれも SHA-256 で確かめます。") }
+              footer: { Text("2つのモデルは2つ目のファイル（約11.5 GB）が共通なので、切り替えて取得するのは1つ目だけです。Wi-Fi で、充電しながら取得してください。取得中は画面が消えないようにします。途中で止めても、もう一度押すと続きから再開します。どれも SHA-256 で確かめます。") }
 
             Section {
                 if model.references.isEmpty {
@@ -166,7 +174,7 @@ private struct SetupView: View {
             Section {
                 Text(model.status).font(.callout).foregroundStyle(model.failed ? Color.red : Color.secondary)
                 if model.qwenInstalled {
-                    Button("Qwen4 のモデルを削除", role: .destructive) { confirmRemove = true }
+                    Button("選んでいる Qwen4 のモデルを削除", role: .destructive) { confirmRemove = true }
                         .disabled(model.busy || model.downloading)
                 }
             }
@@ -175,7 +183,7 @@ private struct SetupView: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case let .success(url) = result { model.importReference(url) }
         }
-        .confirmationDialog("Qwen4 のモデル（約32 GB）を削除しますか？", isPresented: $confirmRemove, titleVisibility: .visible) {
+        .confirmationDialog("\(model.variant.label) を削除しますか？（もう一方のモデルが使う共通ファイルは残します）", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("削除", role: .destructive, action: model.removeQwen)
         }
     }
@@ -197,8 +205,32 @@ private struct SettingsView: View {
             Section {
                 Stepper("最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
             } header: { Text("返事の長さ") }
-              footer: { Text("サンプリングは推奨設定（温度 0.7・top_p 0.8・top_k 20・min_p 0.05）で固定しています。") }
+            Section {
+                slider("温度", value: $model.temperature, range: 0...1.5, step: 0.05, format: "%.2f")
+                slider("top_p", value: $model.topP, range: 0.05...1, step: 0.05, format: "%.2f")
+                Stepper("top_k \(model.topK == 0 ? "なし" : String(model.topK))", value: $model.topK, in: 0...100, step: 5)
+                slider("min_p", value: $model.minP, range: 0...0.3, step: 0.01, format: "%.2f")
+                slider("繰り返しペナルティ", value: $model.repeatPenalty, range: 1...1.5, step: 0.01, format: "%.2f")
+                Stepper("繰り返しの対象 \(model.repeatWindow) トークン", value: $model.repeatWindow, in: 0...512, step: 32)
+                Button("推奨設定に戻す", action: model.resetSampling)
+                if model.samplingNeedsCutoff {
+                    Text("JA-NoZhLeak は top_k 40 以下か min_p 0.01 以上が必要なので、min_p を 0.01 にして使います。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } header: { Text("サンプリング") }
+              footer: { Text("推奨設定は 温度 0.7・top_p 0.8・top_k 20・min_p 0.05・繰り返しペナルティ 1.10・対象 128。温度を 0 にすると毎回同じ返事になります。変えた設定は次の返事から使います。") }
         }
         .navigationTitle("設定")
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, format: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: format, value.wrappedValue)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+        }
     }
 }

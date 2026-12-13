@@ -25,6 +25,7 @@ private struct TalkMessage: LocalizedError {
 final class TalkModel: ObservableObject {
     // Setup state
     @Published private(set) var qwenInstalled = false
+    @Published private(set) var installedVariants = Set<QwenVariant>()
     @Published private(set) var voiceInstalled = false
     @Published private(set) var recognitionInstalled = false
     @Published private(set) var references: [IrodoriV5Reference] = []
@@ -49,6 +50,35 @@ final class TalkModel: ObservableObject {
     @Published var systemPrompt: String { didSet { UserDefaults.standard.set(systemPrompt, forKey: "talk.systemPrompt") } }
     @Published var voiceStyle: String { didSet { UserDefaults.standard.set(voiceStyle, forKey: "talk.voiceStyle") } }
     @Published var maxReplyTokens: Int { didSet { UserDefaults.standard.set(maxReplyTokens, forKey: "talk.maxTokens") } }
+    @Published var variant: QwenVariant {
+        didSet {
+            UserDefaults.standard.set(variant.rawValue, forKey: "talk.variant")
+            // A different GGUF needs a new session.
+            let old = qwen; qwen = nil
+            Task { await old?.release() }
+            refresh()
+        }
+    }
+    @Published var temperature: Double { didSet { save(temperature, "talk.temperature") } }
+    @Published var topP: Double { didSet { save(topP, "talk.topP") } }
+    @Published var topK: Int { didSet { save(topK, "talk.topK") } }
+    @Published var minP: Double { didSet { save(minP, "talk.minP") } }
+    @Published var repeatPenalty: Double { didSet { save(repeatPenalty, "talk.repeatPenalty") } }
+    @Published var repeatWindow: Int { didSet { save(repeatWindow, "talk.repeatWindow") } }
+
+    /// Recommended sampling from the JA-NoZhLeak model card (Qwen4 recommendation).
+    static let defaultSampling = (temperature: 0.7, topP: 0.8, topK: 20, minP: 0.05, repeatPenalty: 1.1, repeatWindow: 128)
+
+    private func save(_ value: Any, _ key: String) { UserDefaults.standard.set(value, forKey: key) }
+
+    func resetSampling() {
+        let d = Self.defaultSampling
+        temperature = d.temperature; topP = d.topP; topK = d.topK; minP = d.minP
+        repeatPenalty = d.repeatPenalty; repeatWindow = d.repeatWindow
+    }
+
+    /// True when the JA model would sample without a cutoff; min_p is raised to 0.01 in that case.
+    var samplingNeedsCutoff: Bool { variant.needsCutoff && temperature > 0 && (topK <= 0 || topK > 40) && minP < 0.01 }
 
     static let defaultPrompt = "あなたは「モン」という少女です。理知的で落ち着いているけれど、少し幼さの残る話し方をします。敬語は使わず、相手を「きみ」と呼びます。返事は日本語だけで、2〜3文の短い話し言葉にしてください。箇条書きや記号、絵文字は使わないでください。"
 
@@ -85,6 +115,14 @@ final class TalkModel: ObservableObject {
         systemPrompt = defaults.string(forKey: "talk.systemPrompt") ?? Self.defaultPrompt
         voiceStyle = defaults.string(forKey: "talk.voiceStyle") ?? ""
         maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
+        variant = QwenVariant(rawValue: defaults.string(forKey: "talk.variant") ?? "") ?? .jaNoZhLeak
+        let d = Self.defaultSampling
+        temperature = defaults.object(forKey: "talk.temperature") as? Double ?? d.temperature
+        topP = defaults.object(forKey: "talk.topP") as? Double ?? d.topP
+        topK = defaults.object(forKey: "talk.topK") as? Int ?? d.topK
+        minP = defaults.object(forKey: "talk.minP") as? Double ?? d.minP
+        repeatPenalty = defaults.object(forKey: "talk.repeatPenalty") as? Double ?? d.repeatPenalty
+        repeatWindow = defaults.object(forKey: "talk.repeatWindow") as? Int ?? d.repeatWindow
         selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
         audioEngine.attach(player)
         audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFormat)
@@ -98,7 +136,8 @@ final class TalkModel: ObservableObject {
     var ready: Bool { qwenInstalled && voiceInstalled && recognitionInstalled }
 
     func refresh() {
-        qwenInstalled = qwenStore.installed
+        qwenInstalled = qwenStore.installed(variant)
+        installedVariants = Set(QwenVariant.allCases.filter { qwenStore.installed($0) })
         voiceInstalled = voiceStore.installed(.int8) != nil
         recognitionInstalled = (try? ReazonSpeechModel.validate(recognitionFile)) != nil
         references = (try? library.list()) ?? []
@@ -117,8 +156,9 @@ final class TalkModel: ObservableObject {
     // MARK: - Downloads
 
     func downloadQwen() {
-        startDownload("Qwen4 JA-NoZhLeak") { update in
-            try await self.qwenStore.download { done, total, verifying in
+        let variant = variant
+        startDownload("Qwen4 \(variant.label)") { update in
+            try await self.qwenStore.download(variant) { done, total, verifying in
                 update(Double(done) / Double(total), verifying
                        ? "Qwen4 のファイルを確かめています…"
                        : String(format: "Qwen4 を取得中 %.1f / %.1f GB", Double(done) / 1e9, Double(total) / 1e9))
@@ -174,7 +214,7 @@ final class TalkModel: ObservableObject {
     func removeQwen() {
         Task { @MainActor in
             await qwen?.release(); qwen = nil
-            do { try qwenStore.remove() } catch { report(error) }
+            do { try qwenStore.remove(variant) } catch { report(error) }
             refresh()
         }
     }
@@ -314,7 +354,7 @@ final class TalkModel: ObservableObject {
 
             if qwen == nil {
                 status = "Qwen4 を読み込んでいます…（初回は少しかかります）"
-                qwen = QwenSession(model: try QwenModelFiles(textShards: qwenStore.shardURLs))
+                qwen = QwenSession(model: try QwenModelFiles(textShards: qwenStore.shardURLs(variant)))
             }
             let voice = try voiceEngine()
             let referenceURL = selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map { library.url(for: $0) }
@@ -323,7 +363,9 @@ final class TalkModel: ObservableObject {
             history.append(.user(userText))
             let messages = [QwenMessage.system(systemPrompt)] + history.suffix(12)
             let options = QwenOptions(context: .tokens4K, maxOutputTokens: maxReplyTokens, thinking: false,
-                                      temperature: 0.7, topP: 0.8, topK: 20, minP: 0.05)
+                                      temperature: temperature, topP: topP, topK: max(0, topK),
+                                      minP: samplingNeedsCutoff ? 0.01 : minP,
+                                      repeatPenalty: repeatPenalty, repeatWindow: repeatWindow)
 
             // Sentences flow from the token callback to the synthesizer through this stream.
             let (sentences, sink) = AsyncStream<String>.makeStream()

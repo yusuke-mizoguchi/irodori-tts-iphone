@@ -1,4 +1,4 @@
-// Downloads the pinned Qwen4 35B-A3B JA-NoZhLeak GGUF shards with resume and SHA-256 checks.
+// Downloads the pinned Qwen4 35B-A3B GGUF shards (JA-NoZhLeak or UD-IQ3_S) with resume and SHA-256 checks.
 // File names, sizes, hashes and revisions are the ones Pocket Qwen4 (lib/data/model_store.dart) pins.
 import CryptoKit
 import Foundation
@@ -10,19 +10,40 @@ struct QwenShard: Sendable {
     let url: URL
 }
 
+enum QwenVariant: String, CaseIterable, Identifiable, Sendable {
+    case jaNoZhLeak, iq3s
+
+    var id: String { rawValue }
+    var label: String { self == .jaNoZhLeak ? "JA-NoZhLeak（日本語調整・IQ4_XS）" : "UD-IQ3_S（軽量）" }
+    /// The JA model zeroes Chinese and Hangul rows, so sampling must cut them off (model card).
+    var needsCutoff: Bool { self == .jaNoZhLeak }
+
+    var firstShard: QwenShard {
+        switch self {
+        case .jaNoZhLeak:
+            QwenShard(name: "Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-00001-of-00002.gguf",
+                      bytes: 20_516_282_464,
+                      sha256: "45c906a9cf4460ad7e18db14165616d8206aff24f8e4ff852496fb061c608d4c",
+                      url: URL(string: "https://huggingface.co/mattyatea/Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-GGUF/resolve/41c8c627a8215dc82600103de4f18da85cce194e/Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-00001-of-00002.gguf")!)
+        case .iq3s:
+            QwenShard(name: "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
+                      bytes: 18_288_935_008,
+                      sha256: "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+                      url: URL(string: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf")!)
+        }
+    }
+
+    var shards: [QwenShard] { [firstShard, QwenModelSpec.sharedShard] }
+    var totalBytes: Int64 { shards.reduce(0) { $0 + $1.bytes } }
+}
+
 enum QwenModelSpec {
-    static let shards: [QwenShard] = [
-        QwenShard(name: "Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-00001-of-00002.gguf",
-                  bytes: 20_516_282_464,
-                  sha256: "45c906a9cf4460ad7e18db14165616d8206aff24f8e4ff852496fb061c608d4c",
-                  url: URL(string: "https://huggingface.co/mattyatea/Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-GGUF/resolve/41c8c627a8215dc82600103de4f18da85cce194e/Qwen4-35B-A3B-UD-IQ4_XS-JA-NoZhLeak-00001-of-00002.gguf")!),
-        // All pinned distributions share this second shard.
-        QwenShard(name: "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
-                  bytes: 11_520_258_240,
-                  sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
-                  url: URL(string: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf")!),
-    ]
-    static var totalBytes: Int64 { shards.reduce(0) { $0 + $1.bytes } }
+    // All pinned distributions share this second shard.
+    static let sharedShard = QwenShard(
+        name: "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+        bytes: 11_520_258_240,
+        sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        url: URL(string: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf")!)
 }
 
 struct QwenDownloadError: LocalizedError {
@@ -45,30 +66,42 @@ final class QwenModelStore: @unchecked Sendable {
         ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
     }
 
-    var installed: Bool {
-        QwenModelSpec.shards.allSatisfy { shard in
-            size(file(shard)) == shard.bytes &&
-            (try? String(contentsOf: receipt(shard), encoding: .utf8)) == shard.sha256
-        }
+    private func verified(_ shard: QwenShard) -> Bool {
+        size(file(shard)) == shard.bytes &&
+        (try? String(contentsOf: receipt(shard), encoding: .utf8)) == shard.sha256
     }
 
-    var shardURLs: [URL] { QwenModelSpec.shards.map(file) }
+    func installed(_ variant: QwenVariant) -> Bool { variant.shards.allSatisfy(verified) }
 
-    /// Bytes already on disk (finished files and partial downloads).
-    var storedBytes: Int64 {
-        QwenModelSpec.shards.reduce(0) { total, shard in
+    func shardURLs(_ variant: QwenVariant) -> [URL] { variant.shards.map(file) }
+
+    /// Bytes already on disk for this variant (finished files and partial downloads).
+    func storedBytes(_ variant: QwenVariant) -> Int64 {
+        variant.shards.reduce(0) { total, shard in
             total + max(size(file(shard)), size(partial(shard)))
         }
     }
 
-    func remove() throws {
-        if FileManager.default.fileExists(atPath: directory.path) {
-            try FileManager.default.removeItem(at: directory)
+    /// Removes the variant's own first shard. The shared second shard stays while another variant uses it.
+    func remove(_ variant: QwenVariant) throws {
+        let manager = FileManager.default
+        var shards = [variant.firstShard]
+        let others = QwenVariant.allCases.filter { $0 != variant }
+        let otherInUse = others.contains { other in
+            max(size(file(other.firstShard)), size(partial(other.firstShard))) > 0
+        }
+        if !otherInUse {
+            shards.append(QwenModelSpec.sharedShard)
+        }
+        for shard in shards {
+            for url in [file(shard), partial(shard), receipt(shard)] where manager.fileExists(atPath: url.path) {
+                try manager.removeItem(at: url)
+            }
         }
     }
 
     /// Downloads every shard. `progress` receives (done bytes, total bytes, verifying).
-    func download(progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) async throws {
+    func download(_ variant: QwenVariant, progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) async throws {
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -76,7 +109,7 @@ final class QwenModelStore: @unchecked Sendable {
         var root = directory
         try? root.setResourceValues(values)
 
-        let remaining = QwenModelSpec.totalBytes - storedBytes
+        let remaining = variant.totalBytes - storedBytes(variant)
         if remaining > 0, let free = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage, free < remaining + 1_000_000_000 {
             throw QwenDownloadError(text: String(format: "空き容量が足りません。あと %.1f GB 必要です（空き %.1f GB）。",
@@ -84,13 +117,14 @@ final class QwenModelStore: @unchecked Sendable {
         }
 
         var done: Int64 = 0
-        for shard in QwenModelSpec.shards {
+        let total = variant.totalBytes
+        for shard in variant.shards {
             let target = file(shard)
             if size(target) != shard.bytes {
-                try await fetch(shard, base: done, progress: progress)
+                try await fetch(shard, base: done, total: total, progress: progress)
             }
             if (try? String(contentsOf: receipt(shard), encoding: .utf8)) != shard.sha256 {
-                progress(done, QwenModelSpec.totalBytes, true)
+                progress(done, total, true)
                 let digest = try await Task.detached { try Self.sha256(of: target) }.value
                 guard digest == shard.sha256 else {
                     try? manager.removeItem(at: target)
@@ -99,11 +133,11 @@ final class QwenModelStore: @unchecked Sendable {
                 try shard.sha256.write(to: receipt(shard), atomically: true, encoding: .utf8)
             }
             done += shard.bytes
-            progress(done, QwenModelSpec.totalBytes, false)
+            progress(done, total, false)
         }
     }
 
-    private func fetch(_ shard: QwenShard, base: Int64,
+    private func fetch(_ shard: QwenShard, base: Int64, total: Int64,
                        progress: @escaping @Sendable (Int64, Int64, Bool) -> Void) async throws {
         let part = partial(shard)
         let manager = FileManager.default
@@ -118,7 +152,7 @@ final class QwenModelStore: @unchecked Sendable {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
             let receiver = RangeReceiver(handle: handle, offset: offset) { written in
-                progress(base + written, QwenModelSpec.totalBytes, false)
+                progress(base + written, total, false)
             }
             try await receiver.run(request)
         }
