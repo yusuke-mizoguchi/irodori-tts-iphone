@@ -30,8 +30,12 @@ final class TalkModel: ObservableObject {
     @Published private(set) var recognitionInstalled = false
     @Published private(set) var references: [IrodoriV5Reference] = []
     @Published var selectedReferenceID: UUID? {
-        didSet { UserDefaults.standard.set(selectedReferenceID?.uuidString, forKey: "talk.reference") }
+        didSet {
+            UserDefaults.standard.set(selectedReferenceID?.uuidString, forKey: "talk.reference")
+            if oldValue != selectedReferenceID { warmedUp = false; warmUp() }
+        }
     }
+    @Published private(set) var warmedUp = false
     @Published private(set) var downloadText: String?
     @Published private(set) var downloadFraction: Double?
 
@@ -54,7 +58,7 @@ final class TalkModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(variant.rawValue, forKey: "talk.variant")
             // A different GGUF needs a new session.
-            let old = qwen; qwen = nil
+            let old = qwen; qwen = nil; warmedUp = false
             Task { await old?.release() }
             refresh()
         }
@@ -194,6 +198,7 @@ final class TalkModel: ObservableObject {
                 self.downloadTask = nil; self.downloadFraction = nil; self.downloadText = nil
                 UIApplication.shared.isIdleTimerDisabled = false
                 self.refresh()
+                self.warmUp()
             }
             do {
                 try await body { fraction, text in
@@ -240,10 +245,57 @@ final class TalkModel: ObservableObject {
         }
     }
 
+    private var currentReferenceURL: URL? {
+        selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map { library.url(for: $0) }
+    }
+
+    private func currentOptions() -> QwenOptions {
+        QwenOptions(context: .tokens4K, maxOutputTokens: maxReplyTokens, thinking: false,
+                    temperature: temperature, topP: topP, topK: max(0, topK),
+                    minP: samplingNeedsCutoff ? 0.01 : minP,
+                    repeatPenalty: repeatPenalty, repeatWindow: repeatWindow)
+    }
+
+    private var warmTask: Task<Void, Never>?
+
+    /// Loads everything before the first question, Qwen4 first so it sees the most free memory:
+    /// Qwen4 with the system prompt cached, ReazonSpeech, then Irodori v5 with its decoder windows,
+    /// the selected reference and one short warm-up utterance.
+    func warmUp() {
+        guard ready, !warmedUp, warmTask == nil, !busy, !downloading else { return }
+        busy = true; failed = false
+        warmTask = Task { @MainActor in
+            defer { self.warmTask = nil; self.busy = false }
+            do {
+                if self.qwen == nil {
+                    self.status = "Qwen4 を読み込んでいます…"
+                    self.qwen = QwenSession(model: try QwenModelFiles(textShards: self.qwenStore.shardURLs(self.variant)))
+                }
+                self.status = "キャラクターの設定を読み込んでいます…"
+                try await self.qwen!.prepare([.system(self.systemPrompt)], options: self.currentOptions())
+                if !self.recognizerLoaded {
+                    self.status = "音声認識を読み込んでいます…"
+                    try await self.recognizer.prepare(modelFile: self.recognitionFile)
+                    self.recognizerLoaded = true
+                }
+                self.status = "声の準備をしています…"
+                let voice = try self.voiceEngine()
+                let reference = self.currentReferenceURL
+                try await voice.prepareForConversation(referenceURL: reference)
+                _ = try await voice.preload(IrodoriV5Request(text: "うん、準備できたよ。", style: self.voiceStyle, referenceURL: reference))
+                self.warmedUp = true
+                self.status = "準備できたよ。マイクを押して話しかけてね。"
+            } catch {
+                self.report(error)
+            }
+        }
+    }
+
     private func voiceEngine() throws -> IrodoriV5Engine {
         if let voice { return voice }
         guard let installed = voiceStore.installed(.int8) else { throw TalkMessage(text: "Irodori v5 のモデルを取得してください。") }
-        let engine = IrodoriV5Engine(modelDirectory: installed.directory, referenceLibrary: library)
+        // Conversation mode keeps two decoder windows so new sentence lengths load nothing new.
+        let engine = IrodoriV5Engine(conversationModelDirectory: installed.directory, referenceLibrary: library)
         voice = engine
         return engine
     }
@@ -357,15 +409,12 @@ final class TalkModel: ObservableObject {
                 qwen = QwenSession(model: try QwenModelFiles(textShards: qwenStore.shardURLs(variant)))
             }
             let voice = try voiceEngine()
-            let referenceURL = selectedReferenceID.flatMap { id in references.first { $0.id == id } }.map { library.url(for: $0) }
+            let referenceURL = currentReferenceURL
             let style = voiceStyle
 
             history.append(.user(userText))
             let messages = [QwenMessage.system(systemPrompt)] + history.suffix(12)
-            let options = QwenOptions(context: .tokens4K, maxOutputTokens: maxReplyTokens, thinking: false,
-                                      temperature: temperature, topP: topP, topK: max(0, topK),
-                                      minP: samplingNeedsCutoff ? 0.01 : minP,
-                                      repeatPenalty: repeatPenalty, repeatWindow: repeatWindow)
+            let options = currentOptions()
 
             // Sentences flow from the token callback to the synthesizer through this stream.
             let (sentences, sink) = AsyncStream<String>.makeStream()
@@ -468,6 +517,7 @@ final class TalkModel: ObservableObject {
 final class SentenceSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = ""
+    private var emitted = false
     private static let enders: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
 
     func push(_ chunk: String) -> [String] {
@@ -482,6 +532,14 @@ final class SentenceSplitter: @unchecked Sendable {
             buffer = String(buffer[end...])
             if !sentence.isEmpty { out.append(sentence) }
         }
+        // The first piece speaks at its first comma so the voice starts sooner.
+        if !emitted, out.isEmpty, let comma = buffer.firstIndex(where: { $0 == "、" || $0 == "," }),
+           buffer.distance(from: buffer.startIndex, to: comma) >= 4 {
+            let end = buffer.index(after: comma)
+            out.append(String(buffer[..<end]))
+            buffer = String(buffer[end...])
+        }
+        if !out.isEmpty { emitted = true }
         // Very long sentences start speaking at a comma.
         if buffer.count > 60, let comma = buffer.lastIndex(where: { $0 == "、" || $0 == "," }) {
             let end = buffer.index(after: comma)

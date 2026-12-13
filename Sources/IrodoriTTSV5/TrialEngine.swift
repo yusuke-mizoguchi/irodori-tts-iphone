@@ -185,6 +185,22 @@ public actor IrodoriV5Engine {
         self.useWideDecoder = useWideDecoder
     }
 
+    /// Conversation mode (QwenTalk): reuses two decoder window sizes so a new sentence
+    /// length does not load a new ANE function, and keeps the reference library.
+    public init(conversationModelDirectory modelDirectory: URL, referenceLibrary: IrodoriV5ReferenceLibrary? = nil) {
+        self.modelDirectory = modelDirectory
+        self.library = referenceLibrary
+        self.componentOverrides = nil
+        self.conversation = true
+        self.useWideDecoder = false
+    }
+
+    /// Loads the session, both conversation decoder windows and the reference condition ahead of the first reply.
+    public func prepareForConversation(referenceURL: URL?) throws {
+        try prepareConversationWindows()
+        try prepareReference(at: referenceURL)
+    }
+
     init(modelDirectory: URL, componentOverrides: URL?, conversation: Bool = false) {
         self.modelDirectory = modelDirectory
         self.library = nil

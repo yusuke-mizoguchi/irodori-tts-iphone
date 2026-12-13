@@ -29,7 +29,9 @@ struct TalkView: View {
             NavigationStack { SettingsView(model: model) }
                 .tabItem { Label("設定", systemImage: "slider.horizontal.3") }.tag(2)
         }
-        .onAppear { if !model.ready { page = 1 } }
+        .onAppear {
+            if model.ready { model.warmUp() } else { page = 1 }
+        }
     }
 }
 
