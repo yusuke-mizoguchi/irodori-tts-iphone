@@ -235,9 +235,9 @@ final class TalkModel: ObservableObject {
             }
             activePreset = 0
         }
-        if !presets[activePreset].isEmpty { systemPrompt = presets[activePreset].text }
         referenceNames = defaults.dictionary(forKey: "talk.referenceNames") as? [String: String] ?? [:]
         apiKeyTail = ClaudeKeychain.load().map { String($0.suffix(4)) }
+        if !presets[activePreset].isEmpty { systemPrompt = presets[activePreset].text }
         audioEngine.attach(player)
         audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFormat)
         // Switching the session to play-and-record reconfigures the engine and stops it;
