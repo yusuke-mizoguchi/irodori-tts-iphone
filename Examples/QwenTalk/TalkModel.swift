@@ -42,6 +42,14 @@ struct TurnMetrics {
     }
 }
 
+/// A saved character (system prompt). Five slots; an empty text means the slot is unused.
+struct PromptPreset: Codable, Identifiable, Equatable {
+    var id: Int
+    var name: String
+    var text: String
+    var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
 /// Per-turn timing written from the text callback and the synthesizer task (main actor only).
 private final class TurnTiming: @unchecked Sendable {
     var firstPiece: Double?
@@ -105,6 +113,10 @@ final class TalkModel: ObservableObject {
     @Published private(set) var apiKeyTail: String?
     @Published private(set) var apiTestText: String?
     @Published private(set) var apiTestFailed = false
+
+    /// Saved characters; `systemPrompt` always holds the active one's text.
+    @Published private(set) var presets: [PromptPreset]
+    @Published private(set) var activePreset: Int
 
     /// Display names for reference voices, by id. The files keep their original names.
     @Published private(set) var referenceNames: [String: String]
@@ -210,6 +222,20 @@ final class TalkModel: ObservableObject {
         repeatWindow = defaults.object(forKey: "talk.repeatWindow") as? Int ?? d.repeatWindow
         selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
         brain = ReplyBrain(rawValue: defaults.string(forKey: "talk.brain") ?? "") ?? .qwen
+        let savedPresets = defaults.data(forKey: "talk.presets").flatMap { try? JSONDecoder().decode([PromptPreset].self, from: $0) }
+        if let savedPresets, savedPresets.count == Self.presetCount {
+            presets = savedPresets
+            activePreset = min(max(0, defaults.integer(forKey: "talk.activePreset")), Self.presetCount - 1)
+        } else {
+            // First run with presets: the current prompt becomes the first slot.
+            let current = defaults.string(forKey: "talk.systemPrompt") ?? Self.defaultPrompt
+            presets = (0..<Self.presetCount).map {
+                PromptPreset(id: $0, name: $0 == 0 ? Self.characterName(in: current) ?? "プリセット 1" : "プリセット \($0 + 1)",
+                             text: $0 == 0 ? current : "")
+            }
+            activePreset = 0
+        }
+        if !presets[activePreset].isEmpty { systemPrompt = presets[activePreset].text }
         referenceNames = defaults.dictionary(forKey: "talk.referenceNames") as? [String: String] ?? [:]
         apiKeyTail = ClaudeKeychain.load().map { String($0.suffix(4)) }
         audioEngine.attach(player)
@@ -238,12 +264,56 @@ final class TalkModel: ObservableObject {
     var brainLabel: String { brain == .qwen ? "Qwen4 \(variant.label)" : "Claude Haiku 5.5" }
 
     /// The character's name from the prompt (「ラナ」という…), for the header.
-    var characterName: String {
-        guard let open = systemPrompt.firstIndex(of: "「"),
-              let close = systemPrompt[open...].firstIndex(of: "」"),
-              systemPrompt.distance(from: open, to: close) <= 12 else { return "会話" }
-        let name = systemPrompt[systemPrompt.index(after: open)..<close]
-        return name.isEmpty ? "会話" : String(name)
+    var characterName: String { Self.characterName(in: systemPrompt) ?? "会話" }
+
+    static func characterName(in prompt: String) -> String? {
+        guard let open = prompt.firstIndex(of: "「"),
+              let close = prompt[open...].firstIndex(of: "」"),
+              prompt.distance(from: open, to: close) <= 12 else { return nil }
+        let name = prompt[prompt.index(after: open)..<close]
+        return name.isEmpty ? nil : String(name)
+    }
+
+    // MARK: - Character presets
+
+    static let presetCount = 5
+
+    private func savePresets() {
+        if let data = try? JSONEncoder().encode(presets) { UserDefaults.standard.set(data, forKey: "talk.presets") }
+        UserDefaults.standard.set(activePreset, forKey: "talk.activePreset")
+    }
+
+    func updatePreset(_ index: Int, text: String) {
+        guard presets.indices.contains(index) else { return }
+        presets[index].text = text
+        if index == activePreset { systemPrompt = text }
+        savePresets()
+    }
+
+    func renamePreset(_ index: Int, to name: String) {
+        guard presets.indices.contains(index) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        presets[index].name = trimmed.isEmpty ? "プリセット \(index + 1)" : trimmed
+        savePresets()
+    }
+
+    /// Switches the character; the conversation starts over so the old character's replies do not carry over.
+    func usePreset(_ index: Int) {
+        guard presets.indices.contains(index), !presets[index].isEmpty, index != activePreset, !busy else { return }
+        activePreset = index
+        systemPrompt = presets[index].text
+        savePresets()
+        resetConversation()
+        status = "「\(presets[index].name)」に切り替えました。"
+        warmedUp = false
+        warmUp()
+    }
+
+    func fillPresetWithDefault(_ index: Int) { updatePreset(index, text: Self.defaultPrompt) }
+
+    func clearPreset(_ index: Int) {
+        guard index != activePreset else { return }
+        updatePreset(index, text: "")
     }
 
     func refresh() {

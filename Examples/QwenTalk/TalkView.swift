@@ -465,6 +465,9 @@ private struct SetupView: View {
 private struct SettingsView: View {
     @ObservedObject var model: TalkModel
     @State private var keyText = ""
+    @State private var openPreset: Int?
+    @State private var renamingPreset: Int?
+    @State private var presetName = ""
 
     var body: some View {
         Form {
@@ -505,10 +508,11 @@ private struct SettingsView: View {
               .listRowBackground(Theme.panel)
 
             Section {
-                TextEditor(text: $model.systemPrompt).frame(minHeight: 160).scrollContentBackground(.hidden)
-                Button("最初の口調に戻す") { model.systemPrompt = TalkModel.defaultPrompt }
+                ForEach(model.presets) { preset in
+                    presetRow(preset)
+                }
             } header: { Text("キャラクター（システムプロンプト）") }
-              footer: { Text("短いほど返事が早くなります。変えたら「はじめから」を押すと確実に反映されます。") }
+              footer: { Text("丸を押すとそのキャラクターに切り替わります（会話ははじめからになります）。行を押すと開いて中身を編集します。短いほど返事が早くなります。") }
               .listRowBackground(Theme.panel)
 
             Section {
@@ -540,6 +544,77 @@ private struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("設定")
+        .alert("名前を変える", isPresented: Binding(get: { renamingPreset != nil }, set: { if !$0 { renamingPreset = nil } })) {
+            TextField("名前", text: $presetName)
+            Button("やめる", role: .cancel) { renamingPreset = nil }
+            Button("変える") {
+                if let index = renamingPreset { model.renamePreset(index, to: presetName) }
+                renamingPreset = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func presetRow(_ preset: PromptPreset) -> some View {
+        let active = preset.id == model.activePreset
+        let open = openPreset == preset.id
+        HStack(spacing: 10) {
+            Button {
+                model.usePreset(preset.id)
+            } label: {
+                Image(systemName: active ? "largecircle.fill.circle" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(active ? Theme.blue : (preset.isEmpty ? Theme.gray : Theme.sub))
+            }
+            .buttonStyle(.borderless)
+            .disabled(preset.isEmpty || model.busy)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(preset.name).foregroundStyle(preset.isEmpty ? Theme.sub : Theme.text)
+                    if active {
+                        Text("使用中").font(.system(size: 10.5)).foregroundStyle(Theme.green)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.green.opacity(0.5)))
+                    }
+                }
+                if !open {
+                    Text(preset.isEmpty ? "（空）" : firstLine(preset.text))
+                        .font(.caption).foregroundStyle(Theme.sub).lineLimit(1)
+                }
+            }
+            Spacer()
+            Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(Theme.sub)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { openPreset = open ? nil : preset.id } }
+        if open {
+            TextEditor(text: Binding(get: { model.presets[preset.id].text },
+                                     set: { model.updatePreset(preset.id, text: $0) }))
+                .frame(minHeight: 160)
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10))
+            HStack {
+                Button("これを使う") { model.usePreset(preset.id) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(active || preset.isEmpty || model.busy)
+                Spacer()
+                Button("名前を変える") { presetName = preset.name; renamingPreset = preset.id }
+                    .buttonStyle(.bordered)
+            }
+            HStack {
+                Button("既定の文章を入れる") { model.fillPresetWithDefault(preset.id) }
+                    .buttonStyle(.bordered)
+                Spacer()
+                Button("空にする", role: .destructive) { model.clearPreset(preset.id) }
+                    .buttonStyle(.bordered)
+                    .disabled(active)
+            }
+        }
+    }
+
+    private func firstLine(_ text: String) -> String {
+        text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
     }
 }
 
