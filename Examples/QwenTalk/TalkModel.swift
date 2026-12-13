@@ -593,11 +593,6 @@ final class SentenceSplitter: @unchecked Sendable {
         return rest.isEmpty ? nil : rest
     }
 }
-        let rest = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
-        buffer = ""
-        return rest.isEmpty ? nil : rest
-    }
-}
 
 /// Short Japanese voice markers that Qwen4 writes (for example 【からかい】) and the
 /// Irodori v5 inline tags they stand for (IrodoriV5Markup.tones / .events).
