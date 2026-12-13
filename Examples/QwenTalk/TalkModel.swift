@@ -56,6 +56,8 @@ final class TalkModel: ObservableObject {
     @Published var maxReplyTokens: Int { didSet { UserDefaults.standard.set(maxReplyTokens, forKey: "talk.maxTokens") } }
     /// When off, voice markers are still hidden but no v5 tags are sent.
     @Published var useVoiceMarkers: Bool { didSet { UserDefaults.standard.set(useVoiceMarkers, forKey: "talk.voiceMarkers") } }
+    /// Speak the first piece at a comma (faster start, but a short piece can sound flat).
+    @Published var earlyFirstPiece: Bool { didSet { UserDefaults.standard.set(earlyFirstPiece, forKey: "talk.earlyFirstPiece") } }
     @Published var variant: QwenVariant {
         didSet {
             UserDefaults.standard.set(variant.rawValue, forKey: "talk.variant")
@@ -126,6 +128,7 @@ final class TalkModel: ObservableObject {
         voiceStyle = defaults.string(forKey: "talk.voiceStyle") ?? ""
         maxReplyTokens = defaults.object(forKey: "talk.maxTokens") as? Int ?? 160
         useVoiceMarkers = defaults.object(forKey: "talk.voiceMarkers") as? Bool ?? true
+        earlyFirstPiece = defaults.object(forKey: "talk.earlyFirstPiece") as? Bool ?? false
         variant = QwenVariant(rawValue: defaults.string(forKey: "talk.variant") ?? "") ?? .jaNoZhLeak
         let d = Self.defaultSampling
         temperature = defaults.object(forKey: "talk.temperature") as? Double ?? d.temperature
@@ -452,7 +455,7 @@ final class TalkModel: ObservableObject {
             let index = lines.count - 1
             thinking = true
             status = "考えています…"
-            let splitter = SentenceSplitter()
+            let splitter = SentenceSplitter(earlyComma: earlyFirstPiece)
             let filter = MarkerFilter()
             let response = try await qwen!.generate(messages, options: options) { chunk in
                 let (display, speech) = filter.push(chunk)
@@ -530,11 +533,29 @@ final class TalkModel: ObservableObject {
 }
 
 /// Collects streamed text and releases whole sentences.
+/// Very short pieces are held and joined with the next one: v5 renders a few
+/// characters flat and with a reverberant tail, so each piece keeps some length.
 final class SentenceSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = ""
-    private var emitted = false
+    private var held = ""
+    private let earlyComma: Bool
     private static let enders: Set<Character> = ["。", "！", "？", "!", "?", "\n"]
+    /// Spoken characters a piece needs before it is sent on its own.
+    static let minimumCharacters = 12
+
+    init(earlyComma: Bool) { self.earlyComma = earlyComma }
+
+    private static func spokenCount(_ text: String) -> Int {
+        VoiceMarkers.placeholderPattern
+            .stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+            .filter { !$0.isWhitespace && !"。、！？!?,.」』）)".contains($0) }.count
+    }
+
+    private func release(_ piece: String, into out: inout [String]) {
+        let joined = held + piece
+        if Self.spokenCount(joined) < Self.minimumCharacters { held = joined } else { held = ""; out.append(joined) }
+    }
 
     func push(_ chunk: String) -> [String] {
         lock.lock(); defer { lock.unlock() }
@@ -546,20 +567,20 @@ final class SentenceSplitter: @unchecked Sendable {
             while end < buffer.endIndex, "」』）)".contains(buffer[end]) { end = buffer.index(after: end) }
             let sentence = String(buffer[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
             buffer = String(buffer[end...])
-            if !sentence.isEmpty { out.append(sentence) }
+            if !sentence.isEmpty { release(sentence, into: &out) }
         }
-        // The first piece speaks at its first comma so the voice starts sooner.
-        if !emitted, out.isEmpty, let comma = buffer.firstIndex(where: { $0 == "、" || $0 == "," }),
-           buffer.distance(from: buffer.startIndex, to: comma) >= 4 {
+        // Optional: the first piece may speak at a comma once it is long enough.
+        if earlyComma, out.isEmpty, held.isEmpty,
+           let comma = buffer.firstIndex(where: { $0 == "、" || $0 == "," }),
+           Self.spokenCount(String(buffer[..<comma])) >= Self.minimumCharacters {
             let end = buffer.index(after: comma)
             out.append(String(buffer[..<end]))
             buffer = String(buffer[end...])
         }
-        if !out.isEmpty { emitted = true }
         // Very long sentences start speaking at a comma.
         if buffer.count > 60, let comma = buffer.lastIndex(where: { $0 == "、" || $0 == "," }) {
             let end = buffer.index(after: comma)
-            out.append(String(buffer[..<end]))
+            release(String(buffer[..<end]), into: &out)
             buffer = String(buffer[end...])
         }
         return out
@@ -567,6 +588,11 @@ final class SentenceSplitter: @unchecked Sendable {
 
     func flush() -> String? {
         lock.lock(); defer { lock.unlock() }
+        let rest = (held + buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+        buffer = ""; held = ""
+        return rest.isEmpty ? nil : rest
+    }
+}
         let rest = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
         buffer = ""
         return rest.isEmpty ? nil : rest
