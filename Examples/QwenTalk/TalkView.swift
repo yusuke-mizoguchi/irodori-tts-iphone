@@ -49,15 +49,60 @@ struct TalkView: View {
             ConversationView(model: model)
                 .tabItem { Label("会話", systemImage: "bubble.left.and.bubble.right") }.tag(0)
             NavigationStack { SetupView(model: model) }
-                .tabItem { Label("準備", systemImage: "arrow.down.circle") }.tag(1)
+                .tabItem { Label("声とモデル", systemImage: "waveform") }.tag(1)
             NavigationStack { SettingsView(model: model) }
                 .tabItem { Label("設定", systemImage: "slider.horizontal.3") }.tag(2)
         }
         .toolbarBackground(Theme.dock, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
+        .overlay(alignment: .bottom) { ToastView(text: model.toast).padding(.bottom, 96) }
         .onAppear {
             if model.ready { model.warmUp() } else { page = model.voiceInstalled && model.recognitionInstalled ? 2 : 1 }
         }
+    }
+}
+
+/// Short confirmation that slides up from the bottom and disappears on its own.
+private struct ToastView: View {
+    let text: String?
+
+    var body: some View {
+        ZStack {
+            if let text {
+                Label(text, systemImage: "checkmark.circle.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.text)
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(Theme.panel2, in: Capsule())
+                    .overlay(Capsule().stroke(Theme.line))
+                    .shadow(color: .black.opacity(0.4), radius: 10, y: 4)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(duration: 0.3), value: text)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Step indicator shown while the models load: brain, ear, voice.
+private struct WarmUpBanner: View {
+    let stage: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).tint(Theme.amber)
+            Text("準備しています（頭 → 耳 → 声）").font(.caption)
+            Spacer()
+            HStack(spacing: 4) {
+                ForEach(0..<3) { index in
+                    Circle().fill(index <= stage ? Theme.amber : Theme.amber.opacity(0.25)).frame(width: 8, height: 8)
+                }
+            }
+        }
+        .foregroundStyle(Color(red: 0.95, green: 0.83, blue: 0.54))
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Color(red: 0.16, green: 0.14, blue: 0.07), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(red: 0.35, green: 0.29, blue: 0.11)))
     }
 }
 
@@ -66,82 +111,167 @@ struct TalkView: View {
 private struct ConversationView: View {
     @ObservedObject var model: TalkModel
     @State private var typed = ""
-    @AppStorage("talk.metricsExpanded") private var metricsExpanded = true
+    @State private var detailsOpen = false
+    @State private var statusSheet = false
+    @AppStorage("talk.metricsVisible") private var metricsVisible = true
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            chips
-            MetricsCard(metrics: model.metrics, expanded: $metricsExpanded)
-                .padding(.horizontal, 12).padding(.bottom, 8)
+            navigationBar
+            if let stage = model.warmStage {
+                WarmUpBanner(stage: stage).padding(.horizontal, 14).padding(.bottom, 8)
+            }
+            statusPills
+            if metricsVisible { metrics }
             chat
+            if model.failed { errorBar }
             dock
         }
         .background(Theme.background.ignoresSafeArea())
         .foregroundStyle(Theme.text)
+        .sheet(isPresented: $statusSheet) { StatusSheet(model: model).presentationDetents([.medium]) }
     }
 
-    private var header: some View {
-        HStack {
+    // Navigation bar: avatar, character, voice and a context menu.
+    private var navigationBar: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(LinearGradient(colors: [Theme.deepBlue, Theme.blue], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Text(String(model.characterName.prefix(1))).font(.system(size: 16, weight: .heavy))
+            }
+            .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 1) {
-                Text(model.characterName).font(.system(size: 20, weight: .bold))
-                Text("Qwen Talk 4-v5").font(.caption2).foregroundStyle(Theme.sub)
+                Text(model.characterName).font(.system(size: 17, weight: .bold))
+                Text("\(model.selectedReferenceName)の声で話します").font(.caption2).foregroundStyle(Theme.sub).lineLimit(1)
             }
             Spacer()
-            Button(action: model.resetConversation) {
-                Label("はじめから", systemImage: "arrow.counterclockwise")
-                    .font(.footnote.weight(.semibold))
-                    .padding(.horizontal, 12).padding(.vertical, 7)
+            Menu {
+                Button("はじめから", systemImage: "arrow.counterclockwise", action: model.resetConversation)
+                    .disabled(model.recording)
+                Button(metricsVisible ? "速さの表示を隠す" : "速さの表示を出す", systemImage: "gauge.with.dots.needle.33percent") {
+                    withAnimation { metricsVisible.toggle() }
+                }
+                Button("モデルの状態", systemImage: "info.circle") { statusSheet = true }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .bold))
+                    .frame(width: 36, height: 36)
                     .background(Theme.panel2, in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line))
+                    .foregroundStyle(Theme.sub)
             }
-            .foregroundStyle(Theme.text)
-            .disabled(model.recording)
         }
-        .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 8)
+        .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 8)
     }
 
-    private enum ChipState { case ready, loading, missing }
-
-    private func state(installed: Bool, loaded: Bool) -> ChipState {
-        !installed ? .missing : (loaded ? .ready : (model.busy ? .loading : .missing))
+    // Status indicators: brain, voice, ear. Tap for details.
+    private var statusPills: some View {
+        HStack(spacing: 6) {
+            pill(model.brain == .claude ? "Claude" : "Qwen4", brainColor)
+            pill(model.activeVoiceModel?.short ?? "声なし", voiceColor)
+            pill("ReazonSpeech", earColor)
+        }
+        .padding(.horizontal, 14).padding(.bottom, 8)
+        .contentShape(Rectangle())
+        .onTapGesture { statusSheet = true }
     }
 
-    private var chips: some View {
-        let brainState: ChipState = !model.brainAvailable ? .missing
-            : (model.brainLoaded && model.warmedUp ? .ready : .loading)
-        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
-            chip("頭", model.brainLabel, brainState, highlight: true)
-            chip("声", "Irodori v5 INT8", state(installed: model.voiceInstalled, loaded: model.warmedUp))
-            chip("耳", "ReazonSpeech", state(installed: model.recognitionInstalled, loaded: model.recognizerReady))
-            chip("参照", model.selectedReferenceName, model.voiceInstalled ? .ready : .missing)
+    private var brainColor: Color {
+        !model.brainAvailable ? Theme.gray : (model.brainLoaded && model.warmedUp ? Theme.blue : Theme.amber)
+    }
+    private var voiceColor: Color { !model.voiceInstalled ? Theme.gray : (model.warmedUp ? Theme.green : Theme.amber) }
+    private var earColor: Color { !model.recognitionInstalled ? Theme.gray : (model.recognizerReady ? Theme.green : Theme.amber) }
+
+    private func pill(_ text: String, _ color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).lineLimit(1)
         }
-        .padding(.horizontal, 12).padding(.bottom, 8)
+        .font(.system(size: 11.5))
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(Theme.panel, in: Capsule())
+        .overlay(Capsule().stroke(Theme.line))
     }
 
-    private func chip(_ label: String, _ value: String, _ state: ChipState, highlight: Bool = false) -> some View {
-        let dot: Color = state == .ready ? (highlight ? Theme.blue : Theme.green) : (state == .loading ? Theme.amber : Theme.gray)
-        return HStack(spacing: 6) {
-            Circle().fill(dot).frame(width: 8, height: 8)
-            Text(label).foregroundStyle(Theme.sub).frame(width: 26, alignment: .leading)
-            Text(value).lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 0)
+    // KPI cards and the breakdown bar with an accordion for the details.
+    private var metrics: some View {
+        let m = model.metrics
+        return VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                kpi("声が出るまで", m?.total.map { String(format: "%.2f", $0) }, unit: "秒", main: true)
+                kpi("1文目まで", m?.firstPiece.map { String(format: "%.2f", $0) }, unit: "s")
+                kpi("声の RTF", m?.rtf.map { String(format: "%.2f", $0) }, unit: "")
+            }
+            if let m, let total = m.total, total > 0 {
+                BreakdownBar(metrics: m, total: total).frame(height: 6)
+                DisclosureGroup(isExpanded: $detailsOpen) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        detail("聞き取り", m.hearing, Theme.violet)
+                        detail("返事の1文目まで", m.firstPiece, Theme.blue)
+                        detail("声の1文目", m.firstVoice, Theme.coral)
+                        detail("その他", m.other, Theme.gray)
+                        HStack {
+                            Text(m.tokensPerSecond > 0 ? String(format: "返事 %.0f tok/s", m.tokensPerSecond) : "返事 —")
+                            Spacer()
+                            if let draft = m.draft { Text("先読み \(draft.kept)/\(draft.drafted)") }
+                            else { Text(String(format: "文の間 %.0f ms", m.gapSeconds * 1000)) }
+                        }
+                        .padding(.top, 2)
+                    }
+                    .font(.system(size: 11.5)).monospacedDigit()
+                    .padding(.top, 4)
+                } label: {
+                    Text(String(format: "聞き取り %@ · 1文目 %@ · 声 %@ · その他 %@",
+                                short(m.hearing), short(m.firstPiece), short(m.firstVoice), short(m.other)))
+                        .font(.system(size: 11)).foregroundStyle(Theme.sub).monospacedDigit().lineLimit(1)
+                }
+                .tint(Theme.sub)
+            }
         }
-        .font(.system(size: 12))
-        .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(highlight ? Theme.deepBlue.opacity(0.28) : Theme.panel, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(highlight ? Theme.deepBlue.opacity(0.8) : Theme.line))
+        .padding(.horizontal, 14).padding(.bottom, 6)
+    }
+
+    private func short(_ value: Double?) -> String { value.map { String(format: "%.2f", $0) } ?? "—" }
+
+    private func kpi(_ title: String, _ value: String?, unit: String, main: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 10.5)).foregroundStyle(Theme.sub)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value ?? "—").font(.system(size: main ? 22 : 19, weight: .heavy)).monospacedDigit()
+                    .foregroundStyle(main && value != nil ? Theme.blue : Theme.text)
+                if value != nil, !unit.isEmpty { Text(unit).font(.system(size: 11)).foregroundStyle(Theme.sub) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))
+        .layoutPriority(main ? 1 : 0)
+    }
+
+    private func detail(_ title: String, _ value: Double?, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
+            Text(title).foregroundStyle(Theme.sub)
+            Spacer()
+            Text(value.map { String(format: "%.2f 秒", $0) } ?? "—")
+        }
     }
 
     private var chat: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 12) {
-                    ForEach(model.lines) { line in
-                        bubble(line).id(line.id)
+                if model.lines.isEmpty {
+                    emptyState.padding(.top, 40)
+                } else {
+                    LazyVStack(spacing: 12) {
+                        ForEach(model.lines) { line in
+                            bubble(line).id(line.id)
+                        }
                     }
+                    .padding(.horizontal, 14).padding(.vertical, 6)
                 }
-                .padding(.horizontal, 14).padding(.vertical, 6)
             }
             .onChange(of: model.lines.last?.text) { _, _ in
                 if let last = model.lines.last { proxy.scrollTo(last.id, anchor: .bottom) }
@@ -149,23 +279,36 @@ private struct ConversationView: View {
         }
     }
 
+    // Empty state: what to do first.
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "bubble.left.and.text.bubble.right")
+                .font(.system(size: 38)).foregroundStyle(Theme.blue.opacity(0.8))
+            Text("まだ話していません").font(.headline)
+            Text(model.ready ? "下のボタンを押して話しかけるか、文字で送ってみてね。"
+                             : "「声とモデル」と「設定」で準備をそろえると話せます。")
+                .font(.footnote).foregroundStyle(Theme.sub).multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 40)
+    }
+
     private func bubble(_ line: TalkLine) -> some View {
         let user = line.speaker == .user
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: user ? 18 : 4,
+                                           bottomTrailingRadius: user ? 4 : 18, topTrailingRadius: 18)
         return VStack(alignment: user ? .trailing : .leading, spacing: 3) {
-            if !user { Text(model.characterName).font(.caption2).foregroundStyle(Theme.sub) }
-            Text(line.text.isEmpty ? "…" : line.text)
-                .font(.system(size: 15))
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(user ? Theme.userBubble : Theme.panel2,
-                            in: UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: user ? 18 : 4,
-                                                       bottomTrailingRadius: user ? 4 : 18, topTrailingRadius: 18))
-                .overlay {
-                    if !user {
-                        UnevenRoundedRectangle(topLeadingRadius: 18, bottomLeadingRadius: 4,
-                                               bottomTrailingRadius: 18, topTrailingRadius: 18).stroke(Theme.line)
-                    }
+            Group {
+                if line.text.isEmpty {
+                    TypingDots().padding(.horizontal, 14).padding(.vertical, 13)
+                } else {
+                    Text(line.text).font(.system(size: 15))
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .textSelection(.enabled)
                 }
-                .textSelection(.enabled)
+            }
+            .background(user ? Theme.userBubble : Theme.panel2, in: shape)
+            .overlay { if !user { shape.stroke(Theme.line) } }
             if let note = line.note {
                 Text(note).font(.system(size: 10.5)).foregroundStyle(Theme.sub).monospacedDigit()
             }
@@ -174,18 +317,31 @@ private struct ConversationView: View {
         .padding(user ? .leading : .trailing, 48)
     }
 
+    // Snackbar for errors, with a retry when the models are not ready yet.
+    private var errorBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.red)
+            Text(model.status).font(.footnote).lineLimit(3)
+            Spacer()
+            if !model.warmedUp && model.ready {
+                Button("再試行", action: model.warmUp).font(.footnote.weight(.bold)).foregroundStyle(Theme.blue)
+            }
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(Color(red: 0.2, green: 0.09, blue: 0.13), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.red.opacity(0.4)))
+        .padding(.horizontal, 14).padding(.bottom, 6)
+    }
+
     private var dock: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 if model.busy || model.thinking {
                     ProgressView().controlSize(.small)
                 } else {
-                    Circle().fill(model.failed ? Theme.red : Theme.blue).frame(width: 8, height: 8)
-                        .shadow(color: Theme.blue.opacity(0.5), radius: 4)
+                    Circle().fill(Theme.blue).frame(width: 8, height: 8).shadow(color: Theme.blue.opacity(0.5), radius: 4)
                 }
-                Text(model.status).font(.footnote)
-                    .foregroundStyle(model.failed ? Theme.red : Theme.sub)
-                    .lineLimit(3)
+                Text(model.failed ? "うまくいかなかったよ" : model.status).font(.footnote).foregroundStyle(Theme.sub).lineLimit(2)
                 Spacer()
                 if let memory = model.memoryMiB {
                     Text(String(format: "メモリ %.0f MiB", memory)).font(.caption2).foregroundStyle(Theme.sub).monospacedDigit()
@@ -193,16 +349,22 @@ private struct ConversationView: View {
             }
             HStack(spacing: 8) {
                 TextField("", text: $typed, prompt: Text("文字で話しかける").foregroundStyle(Theme.sub))
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Theme.panel, in: Capsule())
+                    .overlay(Capsule().stroke(Theme.line))
                     .submitLabel(.send)
                     .onSubmit { model.send(text: typed); typed = "" }
-                Button("送る") { model.send(text: typed); typed = "" }
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(Theme.panel2, in: RoundedRectangle(cornerRadius: 14))
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))
-                    .disabled(!model.ready || model.busy || typed.isEmpty)
+                Button {
+                    model.send(text: typed); typed = ""
+                } label: {
+                    Image(systemName: "arrow.up").font(.system(size: 16, weight: .bold))
+                        .frame(width: 40, height: 40)
+                        .background(typed.isEmpty ? Theme.panel2 : Theme.blue, in: Circle())
+                        .overlay(Circle().stroke(Theme.line))
+                        .foregroundStyle(typed.isEmpty ? Theme.sub : .white)
+                }
+                .disabled(!model.ready || model.busy || typed.isEmpty)
+                .accessibilityLabel("送る")
             }
             Button(action: model.toggleRecording) {
                 HStack(spacing: 10) {
@@ -212,7 +374,7 @@ private struct ConversationView: View {
                 .font(.system(size: 17, weight: .heavy))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity).frame(height: 56)
-                .background(micBackground, in: RoundedRectangle(cornerRadius: 20))
+                .background(micBackground, in: Capsule())
             }
             .disabled(!model.ready)
             .opacity(model.ready ? 1 : 0.5)
@@ -235,133 +397,138 @@ private struct ConversationView: View {
     }
 }
 
-/// The latest turn: total wait to the first sound, its parts as a stacked bar, and a few rates.
-private struct MetricsCard: View {
-    let metrics: TurnMetrics?
-    @Binding var expanded: Bool
+/// Skeleton for a reply that has not started yet.
+private struct TypingDots: View {
+    @State private var phase = 0.0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("前のターン　話し終わり → 声が出るまで").font(.caption).foregroundStyle(Theme.sub)
-                Spacer()
-                if let total = metrics?.total {
-                    Text(String(format: "%.2f", total)).font(.system(size: 22, weight: .heavy)).foregroundStyle(Theme.blue).monospacedDigit()
-                    + Text(" 秒").font(.caption).foregroundStyle(Theme.sub)
-                } else {
-                    Text("—").font(.system(size: 22, weight: .heavy)).foregroundStyle(Theme.sub)
-                }
-                Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption2).foregroundStyle(Theme.sub)
-            }
-            if expanded {
-                if let metrics, let total = metrics.total, total > 0 {
-                    bar(metrics, total: total).padding(.top, 8).padding(.bottom, 6)
-                    legend(metrics)
-                    Divider().overlay(Theme.line).padding(.vertical, 7)
-                    stats(metrics)
-                } else {
-                    Text("話しかけると、ここに時間の内訳が出るよ。").font(.caption).foregroundStyle(Theme.sub).padding(.top, 6)
-                }
+        HStack(spacing: 5) {
+            ForEach(0..<3) { index in
+                Circle().fill(Theme.sub).frame(width: 7, height: 7)
+                    .opacity(0.35 + 0.65 * max(0, sin(phase - Double(index) * 0.8)))
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line))
-        .contentShape(Rectangle())
-        .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() } }
+        .onAppear { withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) { phase = .pi * 2 } }
     }
+}
 
-    private struct Part: Identifiable {
-        let name: String
-        let seconds: Double
-        let color: Color
-        var id: String { name }
-    }
+private struct BreakdownBar: View {
+    let metrics: TurnMetrics
+    let total: Double
 
-    private func parts(_ m: TurnMetrics) -> [Part] {
-        [Part(name: "聞き取り", seconds: m.hearing ?? 0, color: Theme.violet),
-         Part(name: "1文目まで", seconds: m.firstPiece ?? 0, color: Theme.blue),
-         Part(name: "声1文目", seconds: m.firstVoice ?? 0, color: Theme.coral),
-         Part(name: "その他", seconds: m.other ?? 0, color: Theme.gray)]
-    }
-
-    private func bar(_ m: TurnMetrics, total: Double) -> some View {
+    var body: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                ForEach(parts(m)) { part in
-                    Rectangle().fill(part.color).frame(width: max(0, geometry.size.width * min(1, part.seconds / total)))
+                ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                    Rectangle().fill(part.1).frame(width: max(0, geometry.size.width * min(1, part.0 / total)))
                 }
                 Spacer(minLength: 0)
             }
         }
-        .frame(height: 10)
-        .background(Theme.background)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .background(Theme.panel)
+        .clipShape(Capsule())
     }
 
-    private func legend(_ m: TurnMetrics) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 4) {
-            ForEach(Array(parts(m).prefix(3))) { part in
-                HStack(spacing: 5) {
-                    RoundedRectangle(cornerRadius: 2).fill(part.color).frame(width: 8, height: 8)
-                    Text(part.name).foregroundStyle(Theme.sub)
-                    Spacer(minLength: 2)
-                    Text(part.seconds > 0 ? String(format: "%.2f s", part.seconds) : "—").monospacedDigit()
-                }
-                .font(.system(size: 11))
-            }
-        }
-    }
-
-    private func stats(_ m: TurnMetrics) -> some View {
-        HStack {
-            stat("声の RTF", m.rtf.map { String(format: "%.2f", $0) } ?? "—")
-            Spacer()
-            stat("返事", m.tokensPerSecond > 0 ? String(format: "%.0f tok/s", m.tokensPerSecond) : "—")
-            Spacer()
-            if let draft = m.draft {
-                stat("先読み", "\(draft.kept)/\(draft.drafted)")
-            } else {
-                stat("文の間", String(format: "%.0f ms", m.gapSeconds * 1000))
-            }
-        }
-        .font(.system(size: 11))
-    }
-
-    private func stat(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(label).foregroundStyle(Theme.sub)
-            Text(value).fontWeight(.semibold).monospacedDigit()
-        }
+    private var parts: [(Double, Color)] {
+        [(metrics.hearing ?? 0, Theme.violet), (metrics.firstPiece ?? 0, Theme.blue),
+         (metrics.firstVoice ?? 0, Theme.coral), (metrics.other ?? 0, Theme.gray)]
     }
 }
 
-// MARK: - Setup
+/// Bottom sheet with what each part is running on.
+private struct StatusSheet: View {
+    @ObservedObject var model: TalkModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                row("頭（返事）", model.brainLabel, model.brainAvailable ? (model.warmedUp ? "準備済み" : "準備中") : "未設定")
+                row("声", model.activeVoiceModel.map { "Irodori v5 \($0.label)" } ?? "なし",
+                    model.voiceInstalled ? (model.warmedUp ? "準備済み" : "準備中") : "未取得")
+                row("耳（音声認識）", "ReazonSpeech Q4_K", model.recognitionInstalled ? (model.recognizerReady ? "準備済み" : "準備中") : "未取得")
+                row("参照音声", model.selectedReferenceName, "")
+                if let memory = model.memoryMiB { row("メモリ", String(format: "%.0f MiB", memory), "") }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.background)
+            .navigationTitle("モデルの状態")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func row(_ title: String, _ value: String, _ state: String) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption).foregroundStyle(Theme.sub)
+                Text(value)
+            }
+            Spacer()
+            if !state.isEmpty { Text(state).font(.caption).foregroundStyle(state == "準備済み" ? Theme.green : Theme.amber) }
+        }
+        .listRowBackground(Theme.panel)
+    }
+}
+
+// MARK: - Voice and models
 
 private struct SetupView: View {
     @ObservedObject var model: TalkModel
     @State private var importing = false
     @State private var confirmRemove = false
     @State private var renaming: IrodoriV5Reference?
+    @State private var deleting: IrodoriV5Reference?
     @State private var newName = ""
 
-    private func row(_ title: String, _ detail: String, installed: Bool, action: @escaping () -> Void) -> some View {
-        HStack {
-            Image(systemName: installed ? "checkmark.circle.fill" : "arrow.down.circle")
-                .foregroundStyle(installed ? Theme.green : Theme.blue)
-            VStack(alignment: .leading) {
-                Text(title)
+    private func badge(_ installed: Bool) -> some View {
+        Text(installed ? "取得済み" : "未取得")
+            .font(.system(size: 10.5))
+            .foregroundStyle(installed ? Theme.green : Theme.sub)
+            .padding(.horizontal, 7).padding(.vertical, 1)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke((installed ? Theme.green : Theme.sub).opacity(0.5)))
+    }
+
+    private func modelRow(_ title: String, _ detail: String, installed: Bool, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) { Text(title); badge(installed) }
                 Text(detail).font(.caption).foregroundStyle(Theme.sub)
             }
             Spacer()
             if !installed {
-                Button("取得", action: action).disabled(model.downloading || model.busy)
+                Button("取得", action: action).buttonStyle(.bordered).disabled(model.downloading || model.busy)
             }
         }
     }
 
     var body: some View {
         Form {
+            if let stage = model.warmStage {
+                Section { WarmUpBanner(stage: stage) }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
+            }
+            Section {
+                Picker("声のモデル", selection: $model.voiceModel) {
+                    ForEach(VoiceModel.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.busy)
+                modelRow("Irodori v5 PDD2", model.mfInstalled ? "取得 約940 MB（MF と共通のファイルを使い回します）" : "取得 約1.46 GB",
+                         installed: model.pdd2Installed, action: model.downloadPDD2)
+                modelRow("Irodori v5 Small MF INT8", "約1.5 GB", installed: model.mfInstalled, action: model.downloadVoice)
+                if let text = model.downloadText {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(text).font(.callout).monospacedDigit()
+                        if let fraction = model.downloadFraction { ProgressView(value: fraction).tint(Theme.blue) }
+                        Button("止める", role: .destructive, action: model.cancelDownload)
+                    }
+                }
+                if model.voiceModel == .pdd2 && !model.pdd2Installed && model.mfInstalled {
+                    Text("PDD2 を取得するまでは Small MF INT8 で話します。").font(.caption).foregroundStyle(Theme.amber)
+                }
+            } header: { Text("声のモデル") }
+              footer: { Text("PDD2 は DeNA の2ステップ版で、Small MF より速く声を作ります。どちらも残るので、切り替えて聴き比べられます。Wi-Fi で、充電しながら取得してください。") }
+              .listRowBackground(Theme.panel)
+
             Section {
                 Picker("Qwen4 のモデル", selection: $model.variant) {
                     ForEach(QwenVariant.allCases) { variant in
@@ -369,59 +536,48 @@ private struct SetupView: View {
                     }
                 }
                 .disabled(model.downloading || model.busy)
-                row("Qwen4 35B-A3B \(model.variant.label)",
-                    model.qwenInstalled
-                        ? String(format: "約%.1f GB · 返事を考えます（オフライン）", Double(model.variant.totalBytes) / 1e9)
-                        : String(format: "取得 約%.1f GB · Claude だけで使うなら不要です", Double(model.qwenDownloadBytes) / 1e9),
-                    installed: model.qwenInstalled, action: model.downloadQwen)
-                row("Irodori v5 Small MF INT8", "約1.5 GB · 声にします", installed: model.voiceInstalled, action: model.downloadVoice)
-                row("ReazonSpeech Q4_K", "約357 MB · 声を文字にします", installed: model.recognitionInstalled, action: model.downloadRecognition)
-                if let text = model.downloadText {
-                    VStack(alignment: .leading) {
-                        Text(text).font(.callout).monospacedDigit()
-                        if let fraction = model.downloadFraction { ProgressView(value: fraction) }
-                        Button("止める", role: .destructive, action: model.cancelDownload)
-                    }
+                modelRow("Qwen4 35B-A3B \(model.variant.label)",
+                         model.qwenInstalled
+                            ? String(format: "約%.1f GB · オフラインで返事を考えます", Double(model.variant.totalBytes) / 1e9)
+                            : String(format: "取得 約%.1f GB · Claude だけで使うなら不要", Double(model.qwenDownloadBytes) / 1e9),
+                         installed: model.qwenInstalled, action: model.downloadQwen)
+                modelRow("ReazonSpeech Q4_K", "約357 MB · 声を文字にします", installed: model.recognitionInstalled, action: model.downloadRecognition)
+                if model.qwenInstalled {
+                    Button("選んでいる Qwen4 のモデルを削除", role: .destructive) { confirmRemove = true }
+                        .disabled(model.busy || model.downloading)
                 }
-            } header: { Text("モデル") }
-              footer: { Text("2つの Qwen4 モデルは2つ目のファイル（約11.5 GB）が共通なので、切り替えて取得するのは1つ目だけです。Wi-Fi で、充電しながら取得してください。途中で止めても、もう一度押すと続きから再開します。どれも SHA-256 で確かめます。") }
+            } header: { Text("そのほかのモデル") }
+              footer: { Text("2つの Qwen4 モデルは2つ目のファイル（約11.5 GB）が共通です。途中で止めても、もう一度押すと続きから再開します。どれも SHA-256 で確かめます。") }
               .listRowBackground(Theme.panel)
 
             Section {
                 referenceRow(nil)
                 ForEach(model.references) { item in
                     referenceRow(item)
-                        .swipeActions {
-                            Button("削除", role: .destructive) { model.removeReference(item) }
-                        }
+                        .swipeActions { Button("削除", role: .destructive) { deleting = item } }
                 }
-                Button {
-                    importing = true
-                } label: {
-                    Label("WAV を取り込む", systemImage: "plus")
-                }
-                .disabled(!model.voiceInstalled || model.busy)
+                Button { importing = true } label: { Label("WAV を取り込む", systemImage: "plus") }
+                    .disabled(!model.voiceInstalled || model.busy)
             } header: { Text("参照音声") }
-              footer: { Text("押すとその声を使います。鉛筆で名前を変えられます（声のファイルはそのまま）。左にずらすと削除します。使用許可のある声だけを使ってください。30秒を超える音声は先頭30秒を使います。") }
+              footer: { Text("押すとその声を使います。⋯ から名前の変更と削除ができます（名前を変えても声のファイルはそのまま）。使用許可のある声だけを使ってください。30秒を超える音声は先頭30秒を使います。") }
               .listRowBackground(Theme.panel)
-
-            Section {
-                Text(model.status).font(.callout).foregroundStyle(model.failed ? Theme.red : Theme.sub)
-                if model.qwenInstalled {
-                    Button("選んでいる Qwen4 のモデルを削除", role: .destructive) { confirmRemove = true }
-                        .disabled(model.busy || model.downloading)
-                }
-            }
-            .listRowBackground(Theme.panel)
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("準備")
+        .navigationTitle("声とモデル")
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case let .success(url) = result { model.importReference(url) }
         }
         .confirmationDialog("\(model.variant.label) を削除しますか？（もう一方のモデルが使う共通ファイルは残します）", isPresented: $confirmRemove, titleVisibility: .visible) {
             Button("削除", role: .destructive, action: model.removeQwen)
+        }
+        .confirmationDialog(deleting.map { "「\(model.displayName($0))」を削除しますか？" } ?? "",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible) {
+            Button("削除", role: .destructive) {
+                if let item = deleting { model.removeReference(item) }
+                deleting = nil
+            }
         }
         .alert("名前を変える", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名前", text: $newName)
@@ -446,12 +602,12 @@ private struct SetupView: View {
             Spacer()
             if let item {
                 Text(String(format: "%.0f 秒", item.seconds)).font(.caption).foregroundStyle(Theme.sub).monospacedDigit()
-                Button {
-                    newName = model.displayName(item); renaming = item
+                Menu {
+                    Button("名前を変える", systemImage: "pencil") { newName = model.displayName(item); renaming = item }
+                    Button("削除", systemImage: "trash", role: .destructive) { deleting = item }
                 } label: {
-                    Image(systemName: "pencil")
+                    Image(systemName: "ellipsis").frame(width: 30, height: 30)
                 }
-                .buttonStyle(.borderless)
                 .foregroundStyle(Theme.blue)
             }
         }
@@ -465,6 +621,7 @@ private struct SetupView: View {
 private struct SettingsView: View {
     @ObservedObject var model: TalkModel
     @State private var keyText = ""
+    @State private var showKey = false
     @State private var openPreset: Int?
     @State private var renamingPreset: Int?
     @State private var presetName = ""
@@ -495,8 +652,18 @@ private struct SettingsView: View {
                     }
                     Button("API キーを削除", role: .destructive, action: model.deleteAPIKey)
                 } else {
-                    SecureField("API キー（sk-ant-…）", text: $keyText)
+                    HStack {
+                        Group {
+                            if showKey { TextField("API キー（sk-ant-…）", text: $keyText) }
+                            else { SecureField("API キー（sk-ant-…）", text: $keyText) }
+                        }
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button { showKey.toggle() } label: {
+                            Image(systemName: showKey ? "eye.slash" : "eye").foregroundStyle(Theme.sub)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(showKey ? "キーを隠す" : "キーを表示")
+                    }
                     Button("保存する") { model.saveAPIKey(keyText); keyText = "" }
                         .disabled(keyText.trimmingCharacters(in: .whitespaces).isEmpty)
                     if let result = model.apiTestText, model.apiTestFailed {
@@ -511,34 +678,28 @@ private struct SettingsView: View {
                 ForEach(model.presets) { preset in
                     presetRow(preset)
                 }
-            } header: { Text("キャラクター（システムプロンプト）") }
+            } header: { Text("キャラクター") }
               footer: { Text("丸を押すとそのキャラクターに切り替わります（会話ははじめからになります）。行を押すと開いて中身を編集します。短いほど返事が早くなります。") }
-              .listRowBackground(Theme.panel)
-
-            Section {
-                TextField("例：落ち着いた声で、少しゆっくり", text: $model.voiceStyle)
-            } header: { Text("話し方の指定（任意）") }
               .listRowBackground(Theme.panel)
 
             Section {
                 Toggle("声の調子の目印を使う", isOn: $model.useVoiceMarkers)
                 Toggle("最初の一言を読点で早く出す", isOn: $model.earlyFirstPiece)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("話し方の指定（任意）").font(.caption).foregroundStyle(Theme.sub)
+                    TextField("例：落ち着いた声で、少しゆっくり", text: $model.voiceStyle)
+                }
                 Text(VoiceMarkers.tones.map { "【\($0.marker)】" }.joined() + " " + VoiceMarkers.events.map { "【\($0.marker)】" }.joined())
                     .font(.caption).foregroundStyle(Theme.sub)
-            } header: { Text("声の調子") }
+            } header: { Text("声の出し方") }
               footer: { Text("キャラクターの設定で返事に目印を書かせ、Irodori v5 の調子のタグに置き換えます（画面には出しません）。オフにすると目印は読まずに消すだけになります。声は15〜28文字ずつのまとまりで作ります。15文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けます。") }
               .listRowBackground(Theme.panel)
 
             Section {
-                Stepper("最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
-            } header: { Text("返事の長さ") }
-              .listRowBackground(Theme.panel)
-
-            Section {
-                NavigationLink("サンプリング（温度・top_p など）") { SamplingView(model: model) }
-                Toggle("先読み生成（MTP・試験中）", isOn: $model.speculative)
-            } header: { Text("Qwen4 だけの設定") }
-              footer: { Text("Claude のときは使いません。先読み生成は今のところ遅くなるので、オフをおすすめします。") }
+                Stepper("返事の長さ 最大 \(model.maxReplyTokens) トークン", value: $model.maxReplyTokens, in: 40...512, step: 20)
+                NavigationLink("Qwen4 のサンプリング・先読み") { SamplingView(model: model) }
+            } header: { Text("くわしい設定") }
+              footer: { Text("サンプリングと先読みは Qwen4 のときだけ使います。") }
               .listRowBackground(Theme.panel)
         }
         .scrollContentBackground(.hidden)
@@ -631,16 +792,17 @@ private struct SamplingView: View {
                 slider("繰り返しペナルティ", value: $model.repeatPenalty, range: 1...1.5, step: 0.01, format: "%.2f")
                 Stepper("繰り返しの対象 \(model.repeatWindow) トークン", value: $model.repeatWindow, in: 0...512, step: 32)
                 Button("推奨設定に戻す", action: model.resetSampling)
+                Toggle("先読み生成（MTP・試験中）", isOn: $model.speculative)
                 if model.samplingNeedsCutoff {
                     Text("JA-NoZhLeak は top_k 40 以下か min_p 0.01 以上が必要なので、min_p を 0.01 にして使います。")
                         .font(.caption).foregroundStyle(Theme.amber)
                 }
-            } footer: { Text("推奨設定は 温度 0.7・top_p 0.8・top_k 20・min_p 0.05・繰り返しペナルティ 1.10・対象 128。温度を 0 にすると毎回同じ返事になります。変えた設定は次の返事から使います。") }
+            } footer: { Text("先読み生成は今のところ遅くなるので、オフをおすすめします。推奨設定は 温度 0.7・top_p 0.8・top_k 20・min_p 0.05・繰り返しペナルティ 1.10・対象 128。温度を 0 にすると毎回同じ返事になります。変えた設定は次の返事から使います。") }
               .listRowBackground(Theme.panel)
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .navigationTitle("サンプリング")
+        .navigationTitle("Qwen4 の設定")
     }
 
     private func slider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, step: Double, format: String) -> some View {

@@ -16,6 +16,14 @@ struct TalkLine: Identifiable {
     var note: String?
 }
 
+/// Which Irodori v5 model makes the voice.
+enum VoiceModel: String, CaseIterable, Identifiable {
+    case mf, pdd2
+    var id: String { rawValue }
+    var label: String { self == .mf ? "Small MF INT8" : "PDD2（速い）" }
+    var short: String { self == .mf ? "Irodori MF" : "Irodori PDD2" }
+}
+
 /// Timing of the latest turn, for the breakdown card.
 struct TurnMetrics {
     var brain: ReplyBrain
@@ -69,6 +77,20 @@ final class TalkModel: ObservableObject {
     @Published private(set) var qwenInstalled = false
     @Published private(set) var installedVariants = Set<QwenVariant>()
     @Published private(set) var voiceInstalled = false
+    @Published private(set) var mfInstalled = false
+    @Published private(set) var pdd2Installed = false
+    /// The model the user picked; PDD2 falls back to Small MF until it is downloaded.
+    @Published var voiceModel: VoiceModel {
+        didSet {
+            UserDefaults.standard.set(voiceModel.rawValue, forKey: "talk.voiceModel")
+            if oldValue != voiceModel { replaceVoiceEngineIfNeeded() }
+        }
+    }
+    /// Warm-up step for the banner: 0 brain, 1 ear, 2 voice; nil when idle.
+    @Published private(set) var warmStage: Int?
+    /// Short confirmation at the bottom of the screen.
+    @Published private(set) var toast: String?
+    private var toastTask: Task<Void, Never>?
     @Published private(set) var recognitionInstalled = false
     @Published private(set) var references: [IrodoriV5Reference] = []
     @Published var selectedReferenceID: UUID? {
@@ -222,6 +244,7 @@ final class TalkModel: ObservableObject {
         repeatWindow = defaults.object(forKey: "talk.repeatWindow") as? Int ?? d.repeatWindow
         selectedReferenceID = defaults.string(forKey: "talk.reference").flatMap(UUID.init(uuidString:))
         brain = ReplyBrain(rawValue: defaults.string(forKey: "talk.brain") ?? "") ?? .qwen
+        voiceModel = VoiceModel(rawValue: defaults.string(forKey: "talk.voiceModel") ?? "") ?? .pdd2
         let savedPresets = defaults.data(forKey: "talk.presets").flatMap { try? JSONDecoder().decode([PromptPreset].self, from: $0) }
         if let savedPresets, savedPresets.count == Self.presetCount {
             presets = savedPresets
@@ -305,6 +328,7 @@ final class TalkModel: ObservableObject {
         savePresets()
         resetConversation()
         status = "「\(presets[index].name)」に切り替えました。"
+        showToast("「\(presets[index].name)」に切り替えました")
         warmedUp = false
         warmUp()
     }
@@ -319,7 +343,9 @@ final class TalkModel: ObservableObject {
     func refresh() {
         qwenInstalled = qwenStore.installed(variant)
         installedVariants = Set(QwenVariant.allCases.filter { qwenStore.installed($0) })
-        voiceInstalled = voiceStore.installed(.int8) != nil
+        mfInstalled = voiceStore.installed(.mfInt8) != nil
+        pdd2Installed = voiceStore.installed(.pdd2) != nil
+        voiceInstalled = mfInstalled || pdd2Installed
         recognitionInstalled = (try? ReazonSpeechModel.validate(recognitionFile)) != nil
         references = (try? library.list()) ?? []
         if let id = selectedReferenceID, !references.contains(where: { $0.id == id }) { selectedReferenceID = nil }
@@ -358,6 +384,45 @@ final class TalkModel: ObservableObject {
         }
     }
 
+    /// PDD2 reuses the shared files of an installed Small MF INT8 (about 940 MB instead of 1.46 GB).
+    func downloadPDD2() {
+        let reuse = voiceStore.installed(.mfInt8)?.directory
+        startDownload("Irodori v5 PDD2") { update in
+            try await self.voiceStore.install(.pdd2, reusing: reuse) { progress in
+                update(progress.fraction, String(format: "PDD2 を取得中 %.0f%%", progress.fraction * 100))
+            }
+            self.voiceModel = .pdd2
+        }
+    }
+
+    /// The model actually used: PDD2 only once it is installed.
+    var activeVoiceModel: VoiceModel? {
+        switch voiceModel {
+        case .pdd2: return pdd2Installed ? .pdd2 : (mfInstalled ? .mf : nil)
+        case .mf: return mfInstalled ? .mf : (pdd2Installed ? .pdd2 : nil)
+        }
+    }
+
+    private var voiceEngineModel: VoiceModel?
+
+    private func replaceVoiceEngineIfNeeded() {
+        guard voice != nil, voiceEngineModel != activeVoiceModel else { return }
+        guard !busy else { return }
+        let old = voice
+        voice = nil; voiceEngineModel = nil; warmedUp = false
+        Task { await old?.unload() }
+        warmUp()
+    }
+
+    func showToast(_ text: String) {
+        toastTask?.cancel()
+        toast = text
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.2))
+            if !Task.isCancelled { self.toast = nil }
+        }
+    }
+
     func downloadRecognition() {
         let target = recognitionFile
         startDownload("ReazonSpeech") { update in
@@ -378,6 +443,7 @@ final class TalkModel: ObservableObject {
                 self.downloadTask = nil; self.downloadFraction = nil; self.downloadText = nil
                 UIApplication.shared.isIdleTimerDisabled = false
                 self.refresh()
+                self.replaceVoiceEngineIfNeeded()
                 self.warmUp()
             }
             do {
@@ -385,6 +451,7 @@ final class TalkModel: ObservableObject {
                     Task { @MainActor in self.downloadFraction = fraction; self.downloadText = text }
                 }
                 self.status = "\(name) の取得と確認が終わりました。"
+                self.showToast("\(name) を取得しました")
             } catch is CancellationError {
                 self.status = "取得を止めました。もう一度押すと続きから再開します。"
             } catch {
@@ -438,6 +505,7 @@ final class TalkModel: ObservableObject {
         if trimmed.isEmpty || trimmed == item.title { referenceNames[item.id.uuidString] = nil }
         else { referenceNames[item.id.uuidString] = trimmed }
         UserDefaults.standard.set(referenceNames, forKey: "talk.referenceNames")
+        showToast("名前を変えました")
     }
 
     // MARK: - Claude key
@@ -447,6 +515,7 @@ final class TalkModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         if ClaudeKeychain.save(trimmed) {
             apiKeyTail = String(trimmed.suffix(4)); apiTestText = nil; apiTestFailed = false
+            showToast("API キーを保存しました")
             refresh(); warmUp()
         } else {
             apiTestText = "キーを保存できませんでした。"; apiTestFailed = true
@@ -492,9 +561,10 @@ final class TalkModel: ObservableObject {
         guard ready, !warmedUp, warmTask == nil, !busy, !downloading else { return }
         busy = true; failed = false
         warmTask = Task { @MainActor in
-            defer { self.warmTask = nil; self.busy = false }
+            defer { self.warmTask = nil; self.busy = false; self.warmStage = nil }
             do {
                 try self.configureSession()
+                self.warmStage = 0
                 if self.brain == .qwen {
                     if self.qwen == nil {
                         self.status = "Qwen4 を読み込んでいます…"
@@ -504,12 +574,14 @@ final class TalkModel: ObservableObject {
                     try await self.qwen!.prepare([.system(self.systemPrompt)], options: self.currentOptions())
                 }
                 self.brainLoaded = true
+                self.warmStage = 1
                 if !self.recognizerLoaded {
                     self.status = "音声認識を読み込んでいます…"
                     try await self.recognizer.prepare(modelFile: self.recognitionFile)
                     self.recognizerLoaded = true
                 }
                 self.recognizerReady = true
+                self.warmStage = 2
                 self.status = "声の準備をしています…"
                 let voice = try self.voiceEngine()
                 let reference = self.currentReferenceURL
@@ -524,11 +596,16 @@ final class TalkModel: ObservableObject {
     }
 
     private func voiceEngine() throws -> IrodoriV5Engine {
-        if let voice { return voice }
-        guard let installed = voiceStore.installed(.int8) else { throw TalkMessage(text: "Irodori v5 のモデルを取得してください。") }
+        if let voice, voiceEngineModel == activeVoiceModel { return voice }
+        guard let model = activeVoiceModel,
+              let installed = voiceStore.installed(model == .pdd2 ? .pdd2 : .mfInt8) else {
+            throw TalkMessage(text: "Irodori v5 のモデルを取得してください。")
+        }
         // Conversation mode keeps two decoder windows so new sentence lengths load nothing new.
+        // A standalone PDD2 folder is detected by the engine and uses its own decoder.
         let engine = IrodoriV5Engine(conversationModelDirectory: installed.directory, referenceLibrary: library)
         voice = engine
+        voiceEngineModel = model
         return engine
     }
 

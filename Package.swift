@@ -16,9 +16,11 @@ let package = Package(
                                  .linkedFramework("Accelerate")]),
         .target(name: "IrodoriTTS", dependencies: ["IrodoriNative"],
                 linkerSettings: [.linkedFramework("AVFoundation")]),
-        // Irodori v5 Small MF Core ML engine, copied from Corvelis/irodori-tts-coreml v0.3.1.
+        // Irodori v5 Core ML engine (Small MF and DeNA PDD2), copied from Corvelis/irodori-tts-coreml v0.4.1
+        // with a conversation-mode initializer added for QwenTalk.
         .target(name: "IrodoriModelFiles"),
         .target(name: "IrodoriTTSV5", dependencies: ["IrodoriModelFiles"],
+                resources: [.copy("PrivacyInfo.xcprivacy")],
                 linkerSettings: [.linkedFramework("Accelerate"), .linkedFramework("AVFoundation"),
                                  .linkedFramework("CoreML")]),
         .executableTarget(name: "IrodoriCLI", dependencies: ["IrodoriTTS"]),
