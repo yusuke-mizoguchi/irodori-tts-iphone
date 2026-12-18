@@ -200,7 +200,7 @@ private struct ConversationView: View {
         return VStack(spacing: 6) {
             HStack(spacing: 6) {
                 kpi("声が出るまで", m?.total.map { String(format: "%.2f", $0) }, unit: "秒", main: true)
-                kpi("1文目まで", m?.firstPiece.map { String(format: "%.2f", $0) }, unit: "s")
+                kpi("1文目まで", m?.firstPiece.map { String(format: "%.2f", $0) }, unit: "秒")
                 kpi("声の RTF", m?.rtf.map { String(format: "%.2f", $0) }, unit: "")
             }
             if let m, let total = m.total, total > 0 {
@@ -236,18 +236,19 @@ private struct ConversationView: View {
 
     private func kpi(_ title: String, _ value: String?, unit: String, main: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 10.5)).foregroundStyle(Theme.sub)
+            Text(title).font(.system(size: 10.5)).foregroundStyle(Theme.sub).lineLimit(1).minimumScaleFactor(0.8)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value ?? "—").font(.system(size: main ? 22 : 19, weight: .heavy)).monospacedDigit()
                     .foregroundStyle(main && value != nil ? Theme.blue : Theme.text)
                 if value != nil, !unit.isEmpty { Text(unit).font(.system(size: 11)).foregroundStyle(Theme.sub) }
             }
+            .lineLimit(1).minimumScaleFactor(0.7)
         }
+        // Equal widths: a layout priority here squeezed the other two cards into a narrow column.
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(Theme.panel, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))
-        .layoutPriority(main ? 1 : 0)
     }
 
     private func detail(_ title: String, _ value: Double?, _ color: Color) -> some View {
@@ -692,7 +693,7 @@ private struct SettingsView: View {
                 Text(VoiceMarkers.tones.map { "【\($0.marker)】" }.joined() + " " + VoiceMarkers.events.map { "【\($0.marker)】" }.joined())
                     .font(.caption).foregroundStyle(Theme.sub)
             } header: { Text("声の出し方") }
-              footer: { Text("キャラクターの設定で返事に目印を書かせ、Irodori v5 の調子のタグに置き換えます（画面には出しません）。オフにすると目印は読まずに消すだけになります。声は15〜28文字ずつのまとまりで作ります。15文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けます。") }
+              footer: { Text("返事に目印を書くよう自動で頼み、Irodori v5 の英語の調子タグに置き換えます（画面には出しません）。Qwen4 には親密な場面用の目印も渡します。オフにすると目印は読まずに消すだけになります。声は15〜28文字ずつのまとまりで作ります。15文字に満たない文は次の文とつなげ、28文字を超える文は読点で分けます。") }
               .listRowBackground(Theme.panel)
 
             Section {

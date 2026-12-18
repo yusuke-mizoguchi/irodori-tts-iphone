@@ -36,7 +36,7 @@ public struct IrodoriV5Markup {
     private static let scopes = IrodoriV5Scope.allCases.map(\.rawValue).joined(separator: "|")
     static let scopedPattern = try! NSRegularExpression(pattern: "</?(?:\(scopes))>")
     private static let pattern = try! NSRegularExpression(
-        pattern: "</?(?:\(scopes))>|" + #"\[(?!n\])[a-zA-Z][a-zA-Z ,.'’!?-]*\]"#)
+        pattern: "</?(?:\(scopes))>|" + #"\[(?!n\])[a-zA-Z][a-zA-Z ,.'’!?-]*\]|\[(?:吐息|喘ぎ)\]"#)
 
     public static func matches(in text: String) -> [Range<String.Index>] {
         guard text.contains("<") || text.contains("[") else { return [] }

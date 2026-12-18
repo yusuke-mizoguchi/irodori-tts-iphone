@@ -190,9 +190,28 @@ final class TalkModel: ObservableObject {
 
     static let defaultPrompt = """
     あなたは「ラナ」という少女。理知的で中性的な話し方をする。一人称は「ぼく」で敬語は絶対に使わず、相手を「きみ」、または「イスケ」と呼ぶ。あなたと相手は仲が良く、あなたは相手に優しく接する。返事は必ず日本語だけで、2〜3文の短い話し言葉にする。
-    声の調子を変える文の頭に目印を1つ付ける：【にこ】【からかい】【照れ】【しょんぼり】【すね】。笑い・ため息・間はその位置に【笑】【ため息】【間】。目印は1つの返事に2つまで。それ以外の記号や絵文字は使わない。
+    """
+
+    /// How to write voice markers. The app adds it to the character prompt, so presets hold only
+    /// the character. Qwen also gets the markers for intimate scenes; Claude does not.
+    static let markerGuide = """
+    声の調子を変える文の頭に目印を1つ付ける：【にこ】【からかい】【照れ】【しょんぼり】【すね】【囁き】。笑い・ため息・間・息をのむ音はその位置に【笑】【ため息】【間】【息のむ】。目印は1つの返事に2つまで。それ以外の記号や絵文字は使わない。
     例：【からかい】ふうん、きみもそういうところあるんだ。【笑】
     """
+    static let adultMarkerGuide = """
+    親密な場面や性的な場面では、次の目印も使ってよい。調子：【甘え】【誘い】【恥じらい】【懇願】【息切れ】【昂り】【余韻】。息や声：【吐息】【喘ぎ】【甘い声】【高い声】【荒い息】【震える息】【キス】。こうした場面では目印を息継ぎの位置（文頭・「……」の後・文末）に置き、1つの返事に4つまで使ってよい。
+    例：【恥じらい】あ、んっ……【息のむ】そこ、だめ……【喘ぎ】声、出ちゃうから……
+    """
+
+    /// The system prompt actually sent. Marker lines that older presets carried are dropped,
+    /// since the guide is added here.
+    func prompt(for brain: ReplyBrain) -> String {
+        let character = systemPrompt.components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("声の調子を変える文の頭に") && !$0.hasPrefix("例：【") }
+            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard useVoiceMarkers else { return character }
+        return character + "\n" + Self.markerGuide + (brain == .qwen ? "\n" + Self.adultMarkerGuide : "")
+    }
 
     private let qwenStore: QwenModelStore
     private let voiceStore: IrodoriV5ModelStore
@@ -571,7 +590,7 @@ final class TalkModel: ObservableObject {
                         self.qwen = QwenSession(model: try QwenModelFiles(textShards: self.qwenStore.shardURLs(self.variant)))
                     }
                     self.status = "キャラクターの設定を読み込んでいます…"
-                    try await self.qwen!.prepare([.system(self.systemPrompt)], options: self.currentOptions())
+                    try await self.qwen!.prepare([.system(self.prompt(for: .qwen))], options: self.currentOptions())
                 }
                 self.brainLoaded = true
                 self.warmStage = 1
@@ -783,13 +802,13 @@ final class TalkModel: ObservableObject {
 
             let rawReply: String
             if let claudeKey {
-                let system = systemPrompt
+                let system = prompt(for: .claude)
                 let reply = try await ClaudeChat(apiKey: claudeKey).reply(system: system, turns: recent,
                                                                           maxTokens: maxReplyTokens, onText: onText)
                 rawReply = reply.text
                 current.tokensPerSecond = reply.tokensPerSecond
             } else {
-                let messages = [QwenMessage.system(systemPrompt)] + recent.map {
+                let messages = [QwenMessage.system(prompt(for: .qwen))] + recent.map {
                     $0.role == .user ? QwenMessage.user($0.text) : QwenMessage.assistant($0.text)
                 }
                 let response = try await qwen!.generate(messages, options: options, onToken: onText)
@@ -984,10 +1003,18 @@ final class SentenceSplitter: @unchecked Sendable {
 enum VoiceMarkers {
     static let tones: [(marker: String, tag: String)] = [
         ("にこ", "warm, smiling tone"), ("からかい", "playful, teasing"), ("照れ", "shy, hesitant"),
-        ("しょんぼり", "sad, subdued"), ("すね", "sulky"),
+        ("しょんぼり", "sad, subdued"), ("すね", "sulky"), ("囁き", "breathy half-whisper"),
+        // Intimate scenes (offered to Qwen only). Delivery combinations from the official NSFW examples.
+        ("甘え", "affectionate, breathy"), ("誘い", "teasing, breathy"), ("恥じらい", "shy, breathy"),
+        ("懇願", "breathy, pleading"), ("息切れ", "breathless, trembling"),
+        ("昂り", "breathy, trembling, overwhelmed"), ("余韻", "breathy, exhausted"),
     ]
     static let events: [(marker: String, tag: String)] = [
         ("笑", "soft breathy giggle"), ("ため息", "soft breathy sigh"), ("間", "brief pause"),
+        ("息のむ", "sharp gasp"),
+        // [吐息] and [喘ぎ] stay Japanese: they work better than the English tags for these sounds.
+        ("吐息", "吐息"), ("喘ぎ", "喘ぎ"), ("甘い声", "soft breathy moan"), ("高い声", "high-pitched breathy moan"),
+        ("荒い息", "panting"), ("震える息", "shaky breathy exhale"), ("キス", "wet kissing sound"),
     ]
     // Placeholders carry no commas or sentence enders, so splitting never cuts a tag.
     static func tonePlaceholder(_ index: Int) -> String { "⟦T\(index)⟧" }
